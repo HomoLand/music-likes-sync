@@ -128,10 +128,11 @@ function runStaticChecks() {
   checks.push(assertIncludes(dockerfile, 'ENV NODE_ENV=production', 'sets production NODE_ENV'));
   checks.push(assertIncludes(dockerfile, 'HOST=0.0.0.0', 'binds the container server to all interfaces'));
   checks.push(assertIncludes(dockerfile, 'apk add --no-cache ffmpeg', 'installs FFmpeg for local Chromaprint alignment'));
+  checks.push(assertIncludes(dockerfile, 'chromium', 'installs Chromium for container-native QQ login'));
   checks.push(assertIncludes(dockerfile, 'RUN npm ci --omit=dev', 'installs production dependencies reproducibly'));
   checks.push(assertIncludes(dockerfile, 'COPY src ./src', 'copies backend source'));
-  checks.push(assertIncludes(dockerfile, 'COPY web ./web', 'copies frontend assets'));
   checks.push(assertIncludes(dockerfile, 'COPY --from=web-build /app/web-app/dist ./web-app/dist', 'copies the built React frontend'));
+  checks.push(assertIncludes(dockerfile, 'HEALTHCHECK', 'defines a lightweight /healthz container healthcheck'));
   checks.push(assertIncludes(dockerfile, 'EXPOSE 4319', 'documents the web port'));
   checks.push(assertIncludes(dockerfile, 'CMD ["node", "src/server.js"]', 'starts the HTTP server directly'));
   checks.push(assertNotIncludes(dockerfile, 'sed -i', 'does not patch source code during image build'));
@@ -162,14 +163,16 @@ async function waitForContainer(containerPort) {
   const started = Date.now();
   while (Date.now() - started < 30000) {
     try {
-      const response = await fetch(`${baseUrl}/api/state`, { cache: 'no-store' });
+      const healthResponse = await fetch(`${baseUrl}/healthz`, { cache: 'no-store' });
+      const healthPayload = await healthResponse.json();
+      const response = await fetch(`${baseUrl}/api/app/state`, { cache: 'no-store' });
       const payload = await response.json();
-      if (response.ok && payload.ok) return;
+      if (healthResponse.ok && healthPayload.ok && response.ok && payload.ok) return;
     } catch {
       await sleep(500);
     }
   }
-  throw new Error(`Container did not answer ${baseUrl}/api/state`);
+  throw new Error(`Container did not answer ${baseUrl}/healthz and /api/app/state`);
 }
 
 function runDocker(args, options = {}) {

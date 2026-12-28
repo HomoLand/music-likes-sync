@@ -2,7 +2,7 @@ import { normalizeText } from './normalize.js';
 import { compareAppleToPlatform } from './match.js';
 
 const STATE_VERSION = 1;
-export const PRODUCT_ADD_MATCHER_VERSION = 4;
+export const PRODUCT_ADD_MATCHER_VERSION = 5;
 
 export function emptyProductAddState() {
   return {
@@ -528,9 +528,20 @@ function restoreProductAddOperation(operation, saved = {}) {
     ? saved.addDecision
     : staleDerivedDecision ? null : saved.addDecision || operation.addDecision;
 
-  if (preserveUserDecision && saved.addDecision?.action === 'skip') {
+  if (!preserveUserDecision && (saved.resolution?.reason === 'target_catalog_search_incomplete'
+    || (rulesChanged && !selectedTrack))) return operation;
+  if (!preserveUserDecision && saved.resolution?.reason === 'close_competing_candidates') {
+    status = 'needs_review';
+    candidateTrack = selectedTrack;
+    resolvedTargetTrack = null;
+  } else if (preserveUserDecision && saved.addDecision?.action === 'skip') {
     status = saved.addDecision?.source === 'ai_user_approved' ? 'not_found' : 'blocked';
     resolvedTargetTrack = null;
+  } else if (!preserveUserDecision && selectedTrack?.audioQuality?.playable === false) {
+    status = 'needs_review';
+    candidateTrack = selectedTrack;
+    resolvedTargetTrack = null;
+    resolution = { reason: 'target_unplayable', message: '无版权/不可播' };
   } else if (revalidation.matched && selectedTrack && !preserveUserDecision) {
     status = 'ready';
     resolvedTargetTrack = selectedTrack;
@@ -550,6 +561,7 @@ function restoreProductAddOperation(operation, saved = {}) {
     };
   } else if (revalidation.status === 'needs_review' && selectedTrack && !preserveUserDecision) {
     status = 'needs_review';
+    candidateTrack = selectedTrack;
     resolvedTargetTrack = null;
     resolution = {
       reason: 'low_confidence_target_match',
@@ -598,6 +610,7 @@ function compactTrack(track) {
     id: clean(track.id, 240),
     mid: clean(track.mid, 240),
     songType: finiteNumber(track.songType ?? track.type),
+    audioQuality: track.audioQuality ?? null,
     type: finiteNumber(track.type ?? track.songType),
     title: clean(track.title || track.name, 500),
     artist: clean(track.artist || artistsText(track.artists), 500),
@@ -644,7 +657,7 @@ function scoreProductAddCandidate(sourceTrack, targetTrack) {
 function isExplicitUserDecision(decision) {
   if (!decision?.action) return false;
   const source = clean(decision.source, 80).toLowerCase();
-  return source !== 'ai';
+  return source !== 'ai' && source !== 'ai_auto';
 }
 
 function compactAliases(value = {}) {

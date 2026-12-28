@@ -1,3 +1,4 @@
+import { extractQQAudioQuality, qqSongType } from './qq-quality.js';
 import { trackArtworkUrl, trackPreviewUrl } from './track-media.js';
 
 const PUNCT_RE = /[\u200b-\u200f\u202a-\u202e'"`’‘“”()[\]{}【】（）<>《》!?！？:：;；,，.。、·•|/\\_—–-]+/g;
@@ -24,6 +25,10 @@ export function normalizeTrack(input, platform = 'unknown') {
     platform,
     id: id === null || id === undefined ? null : String(id),
     mid: input.mid ?? input.songmid ?? input.songMid ?? null,
+    ...(platform === 'qq' ? {
+      songType: qqSongType(input),
+      audioQuality: input.audioQuality || extractQQAudioQuality(raw),
+    } : {}),
     title,
     artists,
     artist: artists.join(' / '),
@@ -249,7 +254,9 @@ export function normalizeDuration(value) {
 export function normalizeText(value, options = {}) {
   let text = String(value ?? '').toLowerCase();
   text = text.normalize('NFKC');
-  text = text.replace(/\s+-\s+.*$/g, ' ');
+  text = text.replace(/\s+-\s+.*$/g, (suffix) => (
+    /\b(?:live|concert|remaster(?:ed)?|remix(?:ed)?|instrumental|inst|off vocal|karaoke|acoustic|cover|radio edit|version|ver|feat|ft|featuring|cv)\b|版|现场|現場|伴奏|混音|声优|聲優|声優|ライブ|リミックス|カラオケ/i.test(suffix) ? ' ' : suffix
+  ));
   if (options.stripVersion) text = text.replace(VERSION_RE, ' ');
   text = text.replace(PUNCT_RE, ' ');
   text = text.replace(/\s+/g, ' ').trim();

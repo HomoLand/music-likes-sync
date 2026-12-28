@@ -1,19 +1,11 @@
 import { buildMatchEvidence, compactTrackForAi } from './evidence.js';
 import { requestAiJson, resolveAiProviderConfig } from './ai-provider.js';
 
-const DEFAULT_MODEL = 'deepseek-v4-pro';
-const DEFAULT_BASE_URL = 'https://api.deepseek.com';
-const DEFAULT_PROVIDER = 'deepseek';
-
-export async function requestDeepSeekMirrorReview({ apiKey, model, operations, thinking = true, baseUrl = DEFAULT_BASE_URL }) {
+export async function requestDeepSeekMirrorReview({ operations, thinking = true, fetchImpl, ...config }) {
   const batch = buildMirrorReviewBatch(operations);
   const response = await requestAiJson({
-    providerConfig: resolveAiProviderConfig({
-      provider: DEFAULT_PROVIDER,
-      apiKey,
-      model: model || DEFAULT_MODEL,
-      baseUrl,
-    }),
+    providerConfig: resolveAiProviderConfig(config.providerConfig || config),
+    fetchImpl,
     messages: [
       { role: 'system', content: MIRROR_REVIEW_SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(batch, null, 2) },

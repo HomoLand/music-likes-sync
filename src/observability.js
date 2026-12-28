@@ -16,6 +16,10 @@ const DEPLOYMENT_ENVIRONMENT = 'local';
 const K8S_CLUSTER_NAME = '';
 
 const API_ROUTES = new Set([
+  '/healthz', '/api/auth/session', '/api/apple/token', '/api/apple/refresh', '/api/qq/check-health',
+  '/api/quality/audit', '/api/quality/scan-upgrades', '/api/notify/bark', '/api/notify/bark/test',
+  '/api/auto-sync', '/api/auto-sync/run', '/api/sync/backups', '/api/sync/backups/restore',
+  '/api/sync/tombstones', '/api/sync/baseline', '/api/sync/baseline/save',
   '/api/sync/progress',
   '/api/state',
   '/api/app/state',
@@ -124,7 +128,7 @@ export function createObservability({ getSyncProgress = () => null } = {}) {
           kind: SpanKind.SERVER,
           attributes: {
             'http.request.method': method,
-            'url.path': route === 'static' ? 'static' : url.pathname,
+            'url.path': route,
             'http.route': route,
             'server.address': req.headers.host || '',
             'service.name': config.serviceName,

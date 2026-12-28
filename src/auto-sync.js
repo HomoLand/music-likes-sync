@@ -16,7 +16,13 @@ export function defaultAutoSyncState(now = new Date().toISOString()) {
     updatedAt: now,
     enabled: false,
     intervalMinutes: AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
-    targets: ['qq', 'netease'],
+    targets: ['qq'],
+    aiAutoResolve: false,
+    aiAutoResolveConsent: false,
+    aiMinConfidence: 0.90,
+    preferHighQuality: true,
+    consecutiveFailures: 0,
+    backoffUntil: '',
     refreshApple: true,
     refreshTargets: true,
     autoExecuteAdditions: true,
@@ -60,6 +66,12 @@ export function normalizeAutoSyncState(input = {}, current = {}, options = {}) {
     enabled,
     intervalMinutes,
     targets,
+    aiAutoResolve: base.aiAutoResolve === true && base.aiAutoResolveConsent === true,
+    aiAutoResolveConsent: base.aiAutoResolveConsent === true,
+    aiMinConfidence: Number.isFinite(Number(base.aiMinConfidence)) ? Math.max(0.85, Math.min(0.99, Number(base.aiMinConfidence))) : 0.90,
+    preferHighQuality: base.preferHighQuality !== false,
+    consecutiveFailures: clampInteger(base.consecutiveFailures, 0, 0, Number.MAX_SAFE_INTEGER),
+    backoffUntil: validTimestamp(base.backoffUntil) ? base.backoffUntil : '',
     refreshApple: base.refreshApple !== false,
     refreshTargets: base.refreshTargets !== false,
     autoExecuteAdditions: base.autoExecuteAdditions !== false,
@@ -95,8 +107,7 @@ export function autoSyncRequiresBaseline(state, policy) {
 
 export function isAutoSyncDue(state, now = new Date().toISOString()) {
   if (!state?.enabled) return false;
-  const next = Date.parse(state.nextRunAt || '');
-  return Number.isNaN(next) || next <= Date.parse(now);
+  return Math.max(Date.parse(state.nextRunAt) || 0, Date.parse(state.backoffUntil) || 0) <= Date.parse(now);
 }
 
 export function emptyAutoSyncRunLog() {
@@ -123,6 +134,14 @@ export function summarizeAutoSync(state, log, options = {}) {
     running: Boolean(options.running),
     intervalMinutes: Number(state?.intervalMinutes || AUTO_SYNC_DEFAULT_INTERVAL_MINUTES),
     targets: Array.isArray(state?.targets) ? state.targets : [],
+    aiAutoResolve: Boolean(state?.aiAutoResolve && state?.aiAutoResolveConsent),
+    aiAutoResolveConsent: Boolean(state?.aiAutoResolveConsent),
+    aiAutoResolveEnabled: Boolean(state?.aiAutoResolve && state?.aiAutoResolveConsent),
+    aiAutoResolveMinConfidence: state?.aiMinConfidence ?? 0.90,
+    aiMinConfidence: state?.aiMinConfidence ?? 0.90,
+    preferHighQuality: state?.preferHighQuality !== false,
+    consecutiveFailures: state?.consecutiveFailures || 0,
+    backoffUntil: state?.backoffUntil || '',
     refreshApple: state?.refreshApple !== false,
     refreshTargets: state?.refreshTargets !== false,
     autoExecuteAdditions: state?.autoExecuteAdditions !== false,
@@ -155,6 +174,7 @@ export function summarizeAutoSyncRun(run) {
     additions: run.additions || {},
     deletionSignals: Number(run.deletionSignals || 0),
     convergence: run.convergence || null,
+    warnings: run.warnings || [],
     error: run.error || '',
   };
 }
@@ -214,7 +234,7 @@ export function assessAppleAutoSyncCapture(capture, reference = {}) {
 function normalizeTargets(value) {
   const list = Array.isArray(value) ? value : String(value || '').split(',');
   const targets = [...new Set(list.map((item) => String(item || '').trim().toLowerCase()).filter(Boolean))];
-  if (!targets.length) return ['qq', 'netease'];
+  if (!targets.length) return ['qq'];
   for (const target of targets) {
     if (!TARGETS.has(target)) throw new Error(`Unsupported auto-sync target: ${target}`);
   }
@@ -234,11 +254,12 @@ function appleCaptureFailure(code, message, details) {
   return { ok: false, code, message, ...details };
 }
 
-function appleSourceIdentity(value) {
+export function appleSourceIdentity(value) {
   try {
     const url = new URL(value);
     const segments = url.pathname.split('/').filter(Boolean);
-    const playlistId = segments.findLast((segment) => /^pl[.-]/i.test(segment));
+    const playlistId = segments.findLast((segment) => /^pl[.-]/i.test(segment))
+      || (segments.at(-2) === 'playlist' ? segments.at(-1) : '');
     return playlistId ? `playlist:${playlistId}` : `${url.hostname}${url.pathname}`.toLowerCase();
   } catch {
     return String(value || '').trim().toLowerCase();

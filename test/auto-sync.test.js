@@ -24,7 +24,7 @@ describe('auto-sync state', () => {
     assert.equal(state.enabled, false);
     assert.equal(state.autoExecuteAdditions, true);
     assert.equal(state.requireBaseline, true);
-    assert.deepEqual(state.targets, ['qq', 'netease']);
+    assert.deepEqual(state.targets, ['qq']);
     assert.equal(validateAutoSyncState(state).ok, true);
   });
 

@@ -51,6 +51,7 @@ export async function resolveMirrorAddOperations(plan, options = {}) {
       queryConcurrency,
       searchTimeoutMs,
       minimumScoreMargin,
+      preferHighQuality: options.preferHighQuality === true,
       targetPlatform: plan.target?.platform || operation.targetPlatform || '',
       searchCache,
       searchTracks: options.searchTracks,
@@ -180,7 +181,10 @@ async function resolveOneAdd(operation, context) {
   }
 
   const decision = classifyTrackCandidates(source, candidates, {
-    ...context.thresholds,
+    threshold: context.thresholds.match,
+    reviewThreshold: context.thresholds.review,
+    addResolution: true,
+    preferHighQuality: context.preferHighQuality,
     allowAmbiguousFingerprint: true,
     minimumScoreMargin: context.minimumScoreMargin,
   });
@@ -304,7 +308,7 @@ function hasAuthoritativeCandidate(source, candidates, threshold) {
     allowAmbiguousFingerprint: true,
   });
   const score = decision.best?.score;
-  return decision.status === 'match' && isAuthoritativeScore(score);
+  return decision.status === 'match' && decision.best?.track.audioQuality?.playable !== false && isAuthoritativeScore(score);
 }
 
 function isAuthoritativeScore(score = {}) {
@@ -340,6 +344,7 @@ function compactResolvedTrack(track, match = null) {
     durationMs: track.durationMs || null,
     isrc: track.isrc || null,
     songType: track.songType ?? null,
+    audioQuality: track.audioQuality ?? null,
     artworkUrl: trackArtworkUrl(track),
     aliases: compactAliases(track.aliases),
     metadata: compactResolvedMetadata(track.metadata),

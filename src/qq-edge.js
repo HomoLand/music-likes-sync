@@ -1,3 +1,4 @@
+import { chromiumFlags, findEdgePath } from './chromium.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -7,10 +8,6 @@ import { DATA_DIR, ensureDirs } from './utils.js';
 const DEFAULT_QQ_URL = 'https://y.qq.com/';
 const DEBUG_PORT = Number(process.env.QQ_EDGE_PORT || 9324);
 const EDGE_PROFILE_DIR = path.join(DATA_DIR, 'qq-edge-profile');
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-];
 const QR_SESSION_TTL_MS = 2 * 60 * 1000;
 
 let edgeProcess = null;
@@ -106,8 +103,17 @@ export async function refreshQQMusicBrowserCredential() {
 
   const browser = await ensureQQMusicBrowser(DEFAULT_QQ_URL, { headless: true, replaceMode: false });
   await ensureQQMusicPage(browser.url, { reload: true });
-  await new Promise((resolve) => setTimeout(resolve, 1400));
-  return captureQQMusicCookies();
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    const capture = await Promise.race([
+      captureQQMusicCookies().catch(() => null),
+      new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()), null).unref()),
+    ]);
+    if (capture?.hasUin && hasCookiePair(capture.cookie, 'qm_keyst')
+      && /(?:^|;\s*)(?:wx)?uin=o?\d+/.test(capture.cookie)) return capture;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(300, Math.max(0, deadline - Date.now()))));
+  }
+  return null;
 }
 
 async function ensureQQMusicBrowser(url, options = {}) {
@@ -125,6 +131,7 @@ async function ensureQQMusicBrowser(url, options = {}) {
     const edgePath = await findEdgePath();
     await fs.mkdir(EDGE_PROFILE_DIR, { recursive: true });
     const args = [
+      ...chromiumFlags,
       `--remote-debugging-port=${DEBUG_PORT}`,
       `--user-data-dir=${EDGE_PROFILE_DIR}`,
       '--disable-extensions',
@@ -391,18 +398,6 @@ async function isHeadlessBrowser() {
   }
 }
 
-async function findEdgePath() {
-  for (const candidate of EDGE_CANDIDATES) {
-    try {
-      await fs.access(candidate);
-      return candidate;
-    } catch {
-      // Try the next common install path.
-    }
-  }
-  throw new Error('没有找到 Microsoft Edge，请确认 Edge 安装在默认路径。');
-}
-
 function normalizeQQUrl(url) {
   const value = String(url || '').trim() || DEFAULT_QQ_URL;
   const parsed = new URL(value);
@@ -542,6 +537,13 @@ class CdpSession {
 function isQQCookie(cookie) {
   const domain = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
   return domain === 'qq.com' || domain.endsWith('.qq.com');
+}
+
+function hasCookiePair(cookieHeader, key) {
+  return String(cookieHeader || '').split(';').some((entry) => {
+    const [name, ...rest] = entry.trim().split('=');
+    return name === key && rest.join('=').trim().length > 0;
+  });
 }
 
 function cookiePriority(name) {

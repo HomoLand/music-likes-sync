@@ -1,15 +1,12 @@
+import { chromiumFlags, findEdgePath } from './chromium.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { DATA_DIR, ensureDirs } from './utils.js';
+import { DATA_DIR, ensureDirs, writeText } from './utils.js';
 
 const DEFAULT_APPLE_URL = 'https://music.apple.com/';
 const DEBUG_PORT = Number(process.env.APPLE_EDGE_PORT || 9323);
 const EDGE_PROFILE_DIR = path.join(DATA_DIR, 'apple-edge-profile');
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-];
 
 let edgeProcess = null;
 
@@ -53,6 +50,7 @@ export async function openAppleMusicBrowser(url = DEFAULT_APPLE_URL, options = {
     const edgePath = await findEdgePath();
     await fs.mkdir(EDGE_PROFILE_DIR, { recursive: true });
     const args = [
+      ...chromiumFlags,
       `--remote-debugging-port=${DEBUG_PORT}`,
       `--user-data-dir=${EDGE_PROFILE_DIR}`,
       '--disable-extensions',
@@ -108,6 +106,9 @@ export async function captureAppleMusicPage(options = {}) {
     throw new Error(result?.message || '当前页面没有抓到歌曲。请确认已经登录，并停留在 Apple Music 的“Favorite Songs / 我喜欢的歌曲”页面。');
   }
 
+  const token = await evaluateCdp(page.webSocketDebuggerUrl,
+    `location.origin === 'https://music.apple.com' && window.MusicKit?.getInstance?.()?.musicUserToken`, 5000).catch(() => '');
+  if (typeof token === 'string' && token.trim()) await writeText(path.join(DATA_DIR, 'apple.token'), token.trim());
   return {
     ...result,
     source: normalizeOptionalAppleUrl(options.sourceUrl) || result.url || page.url,
@@ -226,18 +227,6 @@ async function isHeadlessBrowser() {
   } catch {
     return false;
   }
-}
-
-async function findEdgePath() {
-  for (const candidate of EDGE_CANDIDATES) {
-    try {
-      await fs.access(candidate);
-      return candidate;
-    } catch {
-      // Try the next common install path.
-    }
-  }
-  throw new Error('没有找到 Microsoft Edge：请确认 Edge 安装在默认路径。');
 }
 
 function normalizeAppleUrl(url) {

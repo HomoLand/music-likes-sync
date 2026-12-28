@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": false,
   "type": "module",
-  "description": "Mirror Apple Music liked songs into QQ Music and NetEase Cloud Music with dry-run reconciliation.",
+  "description": "Mirror Apple Music liked songs into QQ Music with ET5T audio-quality ranking, unattended auto-sync, and Bark notifications.",
   "license": "MIT",
   "homepage": "https://github.com/HomoLand/music-likes-sync#readme",
   "repository": {
@@ -28,7 +28,6 @@
   },
   "files": [
     "src/",
-    "web/",
     "web-app/",
     "scripts/",
     "docs/",
@@ -60,7 +59,7 @@
     "smoke:http": "node ./scripts/http-smoke.mjs",
     "smoke:web-app": "node ./scripts/web-app-smoke.mjs",
     "smoke:react-ui": "node ./scripts/react-ui-smoke.mjs",
-    "smoke:ui": "node ./scripts/ui-smoke.mjs",
+    "cleanup:legacy": "node ./scripts/cleanup-legacy-data.mjs",
     "smoke:agent-mcp": "node ./scripts/agent-mcp-smoke.mjs",
     "smoke:docker": "node ./scripts/docker-smoke.mjs",
     "smoke:package": "node ./scripts/package-smoke.mjs",
@@ -68,7 +67,7 @@
     "fetch:docker-report": "node ./scripts/fetch-docker-report.mjs",
     "validate:live": "node ./scripts/live-provider-validation.mjs",
     "audit": "npm audit --omit=dev",
-    "check:release": "npm run check:ci && npm run check:privacy && npm run verify && npm run migrate:state && npm run smoke:package && npm run smoke:fresh-install && npm run validate:live && npm run audit && npm run smoke:http && npm run smoke:web-app && npm run smoke:agent-mcp && npm run smoke:react-ui && npm run smoke:ui && npm run smoke:docker",
+    "check:release": "npm run check:ci && npm run check:privacy && npm run verify && npm run migrate:state && npm run smoke:package && npm run smoke:fresh-install && npm run validate:live && npm run audit && npm run smoke:http && npm run smoke:web-app && npm run smoke:agent-mcp && npm run smoke:react-ui && npm run smoke:docker",
     "check:release:strict": "node ./scripts/release-readiness.mjs",
     "verify": "npm run check:syntax && npm run check:web-app && npm run check:state && npm test && npm run check:match-eval && npm run check:ai-eval",
     "test": "node --test test/*.test.js"

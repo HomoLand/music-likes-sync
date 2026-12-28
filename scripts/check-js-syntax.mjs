@@ -3,7 +3,7 @@ import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const SCOPES = ['src', 'test', 'web', 'scripts'];
+const SCOPES = ['src', 'test', 'scripts'];
 const files = SCOPES.flatMap((scope) => listJavaScriptFiles(path.join(ROOT, scope)));
 
 for (const file of files) {

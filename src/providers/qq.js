@@ -1,6 +1,8 @@
 import { decodeAG1Response, encodeAG1Request, zzcSign } from '@jixun/qmweb-sign';
 
 import { normalizeTrack } from '../normalize.js';
+import { qqSongType } from '../qq-quality.js';
+export { extractQQAudioQuality } from '../qq-quality.js';
 import { normalizeHttpUrl, qqArtworkUrl, trackArtworkUrl } from '../track-media.js';
 import { formatErrorMessage } from '../utils.js';
 
@@ -11,15 +13,27 @@ const QQ_SEARCH_INTERVAL_MS = Math.max(0, Number(process.env.QQ_SEARCH_INTERVAL_
 const QQ_REQUEST_TIMEOUT_MS = Math.max(5000, Number(process.env.QQ_REQUEST_TIMEOUT_MS || 30000));
 let qqSearchQueue = Promise.resolve();
 let lastQQSearchAt = 0;
-let qqCookie = {};
+
+// Provider errors and malformed response bodies can echo cookies. Do not propagate either.
+async function qqRequest(url, options, request = fetch) {
+  try {
+    return await request(url, { redirect: 'error', signal: AbortSignal.timeout(QQ_REQUEST_TIMEOUT_MS), ...options });
+  } catch {
+    throw new Error('QQ Music fetch failed');
+  }
+}
+
+function decodeQQJson(text) {
+  try { return JSON.parse(text); } catch { throw new Error('QQ 音乐响应无法解析。'); }
+}
 
 export async function fetchQQLiked(cookie, options = {}) {
   if (!cookie) {
     return skipped('qq', '未提供 QQ 音乐 cookie');
   }
 
-  setQQCookieOrThrow(cookie);
-  const uin = options.uin || qqCookie.uin;
+  const parsed = requireQQCookie(cookie);
+  const uin = options.uin || parsed.uin;
   if (!uin) {
     return skipped('qq', 'QQ cookie 中没有 uin/wxuin');
   }
@@ -44,14 +58,14 @@ export async function fetchQQLiked(cookie, options = {}) {
 }
 
 export async function listQQPlaylists(cookie, options = {}) {
-  setQQCookieOrThrow(cookie);
-  const created = await getQQUserSonglists(cookie, options.uin || qqCookie.uin);
+  const parsed = requireQQCookie(cookie);
+  const created = await getQQUserSonglists(cookie, options.uin || parsed.uin);
   return (created?.list || []).map((item, index) => normalizeQQPlaylist(item, index));
 }
 
 export async function fetchQQPlaylistSnapshot(cookie, playlistId, options = {}) {
   if (!playlistId) throw new Error('缺少 QQ 音乐目标歌单 ID');
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   const playlist = await resolveQQPlaylistInfo(cookie, playlistId, options);
   const tracks = await fetchQQPlaylistTracks(cookie, playlist);
   return {
@@ -80,13 +94,12 @@ export async function searchQQTracks(cookie, query, options = {}) {
 }
 
 export async function resolveQQTrackMedia(cookie, track = {}, options = {}) {
-  setQQCookieOrThrow(cookie);
+  const { uin } = requireQQCookie(cookie);
   const mid = String(track.mid || track.songmid || track.songMid || '').trim();
   const id = String(track.id || track.songid || track.songId || '').trim();
   if (!mid && !id) throw new Error('缺少 QQ 音乐歌曲标识，无法解析试听。');
 
-  const uin = qqCookie.uin || '0';
-  const songType = Number(track.songType ?? track.songtype ?? track.type ?? 0) || 0;
+  const songType = qqSongType(track);
   const guid = String(options.guid || '2796982635');
   const initialMediaMid = qqTrackMediaMid(track) || mid;
   const payload = buildQQMediaPayload({
@@ -165,7 +178,7 @@ function buildQQMediaPayload({ cookie, guid, id, includeDetail, mediaMid, mid, s
 }
 
 async function requestQQMediaPayload(request, cookie, payload) {
-  const response = await request(QQ_MUSICU_URL, {
+  const response = await qqRequest(QQ_MUSICU_URL, {
     method: 'POST',
     headers: {
       'content-type': 'application/json;charset=utf-8',
@@ -173,10 +186,10 @@ async function requestQQMediaPayload(request, cookie, payload) {
       cookie: rawCookieHeader(cookie),
     },
     body: JSON.stringify(payload),
-  });
+  }, request);
   const text = await response.text();
   if (!response.ok) throw new Error(`QQ 音乐试听地址读取失败：HTTP ${response.status}`);
-  return JSON.parse(text);
+  return decodeQQJson(text);
 }
 
 function qqTrackMediaMid(track = {}, detail = {}) {
@@ -196,7 +209,7 @@ function qqTrackMediaMid(track = {}, detail = {}) {
 export async function createQQPlaylist(cookie, options = {}) {
   const name = String(options.name || '').trim();
   if (!name) throw new Error('缺少 QQ 音乐歌单名');
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   const result = await createQQSonglist(cookie, name);
   const dirid = result?.dirid || result?.id;
   if (!dirid) throw new Error('QQ 音乐歌单创建失败：没有返回 dirid');
@@ -213,7 +226,7 @@ export async function createQQPlaylist(cookie, options = {}) {
 export async function addQQTracksToPlaylist(cookie, playlistId, tracks, options = {}) {
   const ids = normalizeQQWriteTracks(tracks);
   if (!playlistId) throw new Error('缺少 QQ 音乐目标歌单 dirid；写入“我喜欢”可填 201');
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   if (!ids.length) {
     return {
       requested: 0,
@@ -256,7 +269,7 @@ export async function addQQTracksToPlaylist(cookie, playlistId, tracks, options 
       const fallbackTracks = chunk.filter((track) => track.mid);
       if (fallbackTracks.length === chunk.length) {
         try {
-          await addQQSongsByMid(cookie, playlist.dirid, fallbackTracks.map((track) => track.mid));
+          await addQQSongsByMid(cookie, playlist.dirid, fallbackTracks);
           batches.push({
             requested: chunk.length,
             code: 100,
@@ -284,7 +297,7 @@ export async function addQQTracksToPlaylist(cookie, playlistId, tracks, options 
 
   for (const chunk of chunkArray(midOnlyTracks, batchSize)) {
     try {
-      await addQQSongsByMid(cookie, playlist.dirid, chunk.map((track) => track.mid));
+      await addQQSongsByMid(cookie, playlist.dirid, chunk);
       batches.push({
         requested: chunk.length,
         code: 100,
@@ -317,7 +330,7 @@ export async function addQQTracksToPlaylist(cookie, playlistId, tracks, options 
     ));
     for (const chunk of chunkArray(fallbackTracks, batchSize)) {
       try {
-        await addQQSongsByMid(cookie, playlist.dirid, chunk.map((track) => track.mid));
+        await addQQSongsByMid(cookie, playlist.dirid, chunk);
         batches.push({
           requested: chunk.length,
           code: 100,
@@ -368,7 +381,7 @@ export async function removeQQTracksFromPlaylist(cookie, playlistId, tracks, opt
   if (!ids.length) {
     return emptyQQMutationResult();
   }
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
 
   const playlist = await resolveQQPlaylistInfo(cookie, playlistId);
   const batchSize = Math.min(100, Math.max(1, Number(options.batchSize || 80)));
@@ -456,7 +469,7 @@ async function findLikedPlaylist(cookie, uin) {
 
 async function getQQUserSonglists(cookie, uin) {
   const parsed = parseCookie(cookie);
-  const hostuin = String(uin || parsed.uin || qqCookie.uin || '').replace(/\D/g, '');
+  const hostuin = String(uin || parsed.uin || '').replace(/\D/g, '');
   try {
     return await getQQUserSonglistsViaMusicu(cookie, hostuin);
   } catch (modernError) {
@@ -503,7 +516,7 @@ async function getQQUserSonglistsLegacy(cookie, hostuin) {
       hostuin,
       sin: 0,
       size: 200,
-      g_tk: 5381,
+      g_tk: qqGtk(parseCookie(cookie)),
       loginUin: hostuin || 0,
       format: 'json',
       inCharset: 'utf8',
@@ -518,10 +531,10 @@ async function getQQUserSonglistsLegacy(cookie, hostuin) {
     cookie,
   });
   if (Number(result.code) === 4000) {
-    throw new Error(result.message || result.msg || 'check privacy error');
+    throw new Error('check privacy error');
   }
   if (!result.data?.disslist) {
-    throw new Error(`QQ 音乐获取用户歌单失败：${result.message || result.msg || result.code || 'empty response'}`);
+    throw new Error(`QQ 音乐获取用户歌单失败：code ${Number(result.code)}`);
   }
   const list = [...result.data.disslist];
   const liked = list.find((item) => Number(item.dirid) === 201);
@@ -582,7 +595,7 @@ async function getQQSonglist(cookie, id) {
   });
   const detail = result.cdlist?.[0];
   if (!detail) {
-    throw new Error(`QQ 音乐读取歌单失败：${result.message || result.msg || result.code || 'empty cdlist'}`);
+    throw new Error(`QQ 音乐读取歌单失败：code ${Number(result.code)}`);
   }
   return detail;
 }
@@ -593,7 +606,7 @@ async function getQQSonglistMap(cookie, dirid) {
     data: {
       dirid,
       dirinfo: 1,
-      g_tk: 5381,
+      g_tk: qqGtk(parseCookie(cookie)),
       format: 'json',
     },
     cookie,
@@ -611,7 +624,7 @@ async function getQQSonglistMap(cookie, dirid) {
 async function createQQSonglist(cookie, name) {
   const parsed = parseCookie(cookie);
   const result = await qqFetchJson({
-    url: 'https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=5381',
+    url: `https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=${qqGtk(parseCookie(cookie))}`,
     method: 'POST',
     data: {
       loginUin: parsed.uin,
@@ -622,7 +635,7 @@ async function createQQSonglist(cookie, name) {
       notice: 0,
       platform: 'yqq',
       needNewCode: 0,
-      g_tk: 5381,
+      g_tk: qqGtk(parseCookie(cookie)),
       uin: parsed.uin,
       name,
       show: 1,
@@ -638,7 +651,7 @@ async function createQQSonglist(cookie, name) {
   if (Number(result.code) === 21) throw new Error('QQ 音乐歌单创建失败：歌单重名');
   if (Number(result.code) === 1) throw new Error('QQ 音乐未登录');
   if (Number(result.code || 0) !== 0) {
-    throw new Error(`QQ 音乐歌单创建失败：${result.msg || result.message || `code ${result.code}`}`);
+    throw new Error(`QQ 音乐歌单创建失败：code ${Number(result.code)}`);
   }
   return {
     dirid: result.dirid,
@@ -646,27 +659,27 @@ async function createQQSonglist(cookie, name) {
   };
 }
 
-async function addQQSongsByMid(cookie, dirid, mids) {
-  const list = mids.filter(Boolean);
+async function addQQSongsByMid(cookie, dirid, tracks) {
+  const list = tracks.filter((track) => track.mid);
   if (!list.length) return;
   const result = await qqFetchJson({
-    url: 'https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=5381',
+    url: `https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=${qqGtk(parseCookie(cookie))}`,
     data: {
-      midlist: list.join(','),
-      typelist: new Array(list.length).fill(13).join(','),
+      midlist: list.map((track) => track.mid).join(','),
+      typelist: list.map(qqSongType).join(','),
       dirid,
       addtype: '',
       formsender: 4,
       r2: 0,
       r3: 1,
       utf8: 1,
-      g_tk: 5381,
+      g_tk: qqGtk(parseCookie(cookie)),
     },
     cookie,
   });
   if (Number(result.code || 0) === 1000) throw new Error('QQ 音乐未登录');
   if (Number(result.code || 0) !== 0) {
-    throw new Error(`QQ 音乐添加歌曲失败：${result.msg || result.message || `code ${result.code}`}`);
+    throw new Error(`QQ 音乐添加歌曲失败：code ${Number(result.code)}`);
   }
 }
 
@@ -675,7 +688,7 @@ async function removeQQSongsById(cookie, dirid, ids) {
   const list = ids.filter(Boolean);
   if (!list.length) return;
   const result = await qqFetchJson({
-    url: 'https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=5381',
+    url: `https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=${qqGtk(parseCookie(cookie))}`,
     data: {
       loginUin: parsed.uin,
       hostUin: 0,
@@ -699,7 +712,7 @@ async function removeQQSongsById(cookie, dirid, ids) {
   });
   if (Number(result.code || 0) === 1000) throw new Error('QQ 音乐未登录');
   if (Number(result.code || 0) !== 0) {
-    throw new Error(`QQ 音乐删除歌曲失败：${result.msg || result.message || `code ${result.code}`}`);
+    throw new Error(`QQ 音乐删除歌曲失败：code ${Number(result.code)}`);
   }
 }
 
@@ -732,10 +745,10 @@ async function qqFetchJson(options = {}) {
     ).toString();
   }
 
-  const response = await fetch(url, fetchOptions);
+  const response = await qqRequest(url, fetchOptions);
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`QQ 音乐请求失败：HTTP ${response.status} ${text.slice(0, 160)}`);
+    throw new Error(`QQ 音乐请求失败：HTTP ${response.status}`);
   }
   return parseQQJsonText(text);
 }
@@ -748,7 +761,7 @@ function parseQQJsonText(text) {
     .replace(/^MusicJsonCallback\(/, '')
     .replace(/^jsonCallback\(/, '')
     .replace(/\);?$/, '');
-  return JSON.parse(unwrapped);
+  return decodeQQJson(unwrapped);
 }
 
 function normalizeQQTrack(item) {
@@ -758,6 +771,8 @@ function normalizeQQTrack(item) {
     id: data.songid || data.id,
     mid: data.songmid || data.mid,
     title: data.songname || data.name || data.title,
+    isrc: data.isrc || data.isrcCode,
+    songType: qqSongType(data),
     artists: singers.map((singer) => singer.name || singer.title || singer),
     album: data.albumname || data.album?.name || data.albumName,
     artworkUrl: qqArtworkUrl(data.album?.mid || data.album?.pmid),
@@ -769,10 +784,7 @@ function normalizeQQTrack(item) {
     },
     raw: item,
   }, 'qq');
-  return {
-    ...track,
-    songType: data.songType ?? data.songtype ?? data.type ?? 13,
-  };
+  return track;
 }
 
 async function searchQQTracksWithRetry({ cookie, keywords, limit, retries, onRetry }) {
@@ -797,7 +809,7 @@ async function directSearchQQ(cookie, keywords, limit) {
   try {
     const payload = {
       comm: {
-        g_tk: 5381,
+        g_tk: qqGtk(parseCookie(cookie)),
         uin: parseCookie(cookie).uin || '0',
         format: 'json',
         inCharset: 'utf-8',
@@ -821,7 +833,7 @@ async function directSearchQQ(cookie, keywords, limit) {
         },
       },
     };
-    const response = await fetch(QQ_SEARCH_URL, {
+    const response = await qqRequest(QQ_SEARCH_URL, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -833,22 +845,31 @@ async function directSearchQQ(cookie, keywords, limit) {
     });
     const text = await response.text();
     if (!response.ok) {
-      throw new Error(`QQ 音乐搜索失败：HTTP ${response.status} ${text.slice(0, 120)}`);
+      throw new Error(`QQ 音乐搜索失败：HTTP ${response.status}`);
     }
-    const result = JSON.parse(text);
+    const result = decodeQQJson(text);
     const code = Number(result?.req?.code ?? result?.code ?? 0);
     if (code !== 0) {
       throw new Error(`QQ 音乐搜索失败：code ${code}`);
     }
     const list = result?.req?.data?.body?.song?.list || [];
-    return list.map((item) => normalizeQQTrack(item));
+    const uniqueTracks = new Map();
+    for (const item of list) {
+      for (const row of [item, ...(Array.isArray(item.grp) ? item.grp : [])]) {
+        if (!row) continue;
+        const track = normalizeQQTrack(row);
+        const key = track.mid || track.id;
+        if (key && !uniqueTracks.has(key)) uniqueTracks.set(key, track);
+      }
+    }
+    return [...uniqueTracks.values()];
   } finally {
     clearTimeout(timer);
   }
 }
 
 async function resolveQQPlaylistInfo(cookie, playlistId, options = {}) {
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   const id = String(playlistId || '').trim();
   if (!id) throw new Error('缺少 QQ 音乐目标歌单 dirid');
 
@@ -888,7 +909,7 @@ async function fetchQQPlaylistTrackSet(cookie, playlist, options = {}) {
 }
 
 async function fetchQQPlaylistTrackSetOnce(cookie, playlist) {
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   const ids = emptyQQTrackSet();
   const tracks = await fetchQQPlaylistTracks(cookie, playlist);
   for (const track of tracks) addQQTrackToSet(ids, track);
@@ -897,7 +918,7 @@ async function fetchQQPlaylistTrackSetOnce(cookie, playlist) {
 }
 
 async function fetchQQPlaylistTracks(cookie, playlist) {
-  setQQCookieOrThrow(cookie);
+  requireQQCookie(cookie);
   try {
     return await fetchQQPlaylistTracksViaMusicu(cookie, playlist);
   } catch (modernError) {
@@ -981,7 +1002,7 @@ async function addQQSongsViaMusicu(cookie, playlist, tracks) {
         dirId: Number(playlist.dirid || playlist.id),
         v_songInfo: tracks.map((track) => ({
           songId: Number(track.id),
-          songType: Number.isFinite(Number(track.songType)) ? Number(track.songType) : 0,
+          songType: qqSongType(track),
         })),
       },
     },
@@ -991,7 +1012,7 @@ async function addQQSongsViaMusicu(cookie, playlist, tracks) {
   const data = response.data || {};
   const retCode = Number(data.retCode ?? data.code ?? 0);
   if (code !== 0 || retCode !== 0) {
-    throw new Error(`QQ 音乐添加歌曲失败：code ${code} / retCode ${retCode} ${data.retMsg || data.msg || ''}`.trim());
+    throw new Error(`QQ 音乐添加歌曲失败：code ${code} / retCode ${retCode}`);
   }
   return data;
 }
@@ -1005,7 +1026,7 @@ async function removeQQSongsViaMusicu(cookie, playlist, tracks) {
         dirId: Number(playlist.dirid || playlist.id),
         v_songInfo: tracks.map((track) => ({
           songId: Number(track.id),
-          songType: Number.isFinite(Number(track.songType)) ? Number(track.songType) : 13,
+          songType: qqSongType(track),
         })),
       },
     },
@@ -1015,13 +1036,13 @@ async function removeQQSongsViaMusicu(cookie, playlist, tracks) {
   const data = response.data || {};
   const retCode = Number(data.retCode ?? data.code ?? 0);
   if (code !== 0 || retCode !== 0) {
-    throw new Error(`QQ 音乐删除歌曲失败：code ${code} / retCode ${retCode} ${data.retMsg || data.msg || ''}`.trim());
+    throw new Error(`QQ 音乐删除歌曲失败：code ${code} / retCode ${retCode}`);
   }
   return data;
 }
 
 async function postQQMusicu(cookie, payload) {
-  const response = await fetch(QQ_MUSICU_URL, {
+  const response = await qqRequest(QQ_MUSICU_URL, {
     method: 'POST',
     headers: {
       'content-type': 'application/json;charset=utf-8',
@@ -1034,9 +1055,9 @@ async function postQQMusicu(cookie, payload) {
   });
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`QQ 音乐请求失败：HTTP ${response.status} ${text.slice(0, 120)}`);
+    throw new Error(`QQ 音乐请求失败：HTTP ${response.status}`);
   }
-  return JSON.parse(text);
+  return decodeQQJson(text);
 }
 
 async function postQQMusicuSigned(cookie, payload) {
@@ -1049,7 +1070,7 @@ async function postQQMusicuSigned(cookie, payload) {
   url.searchParams.set('_', String(Date.now()));
   url.searchParams.set('encoding', 'ag-1');
   url.searchParams.set('sign', zzcSign(requestPayload));
-  const response = await fetch(url, {
+  const response = await qqRequest(url, {
     method: 'POST',
     headers: {
       'content-type': 'text/plain;charset=UTF-8',
@@ -1064,12 +1085,7 @@ async function postQQMusicuSigned(cookie, payload) {
   if (!response.ok) {
     throw new Error(`QQ 音乐签名写请求失败：HTTP ${response.status}`);
   }
-  const text = decodeAG1Response(encrypted);
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new Error(`QQ 音乐签名写响应无法解析：${text.slice(0, 120)}`);
-  }
+  return decodeQQJson(decodeAG1Response(encrypted));
 }
 
 function buildQQMusicuComm(cookie) {
@@ -1081,7 +1097,7 @@ function buildQQMusicuComm(cookie) {
     cv: 14090008,
     v: 14090008,
     chid: '10003505',
-    qq: String(parsed.uin || qqCookie.uin || ''),
+    qq: String(parsed.uin || ''),
     authst,
     tmeAppID: 'qqmusic',
     tmeLoginType: Number(parsed.login_type || 2),
@@ -1101,7 +1117,7 @@ function buildQQMusicuComm(cookie) {
 
 function buildQQWebComm(cookie) {
   const parsed = parseCookie(cookie);
-  const uin = Number(parsed.uin || qqCookie.uin || 0);
+  const uin = Number(parsed.uin || 0);
   return {
     cv: 4747474,
     ct: 24,
@@ -1144,8 +1160,7 @@ function normalizeQQWriteTracks(values) {
       ? {
         id: String(value.id || value.songid || value.songId || '').trim(),
         mid: String(value.mid || value.songmid || value.songMid || '').trim(),
-        songType: value.songType ?? value.songtype ?? value.type
-          ?? value.raw?.songType ?? value.raw?.songtype ?? value.raw?.type ?? 13,
+        songType: qqSongType(value),
       }
       : {
         id: '',
@@ -1213,17 +1228,14 @@ function acceptedQQBatchCount(batches = []) {
   ), 0);
 }
 
-function setQQCookieOrThrow(cookie) {
+function requireQQCookie(cookie) {
   if (!String(cookie || '').trim()) throw new Error('缺少 QQ 音乐 cookie，请先登录并抓取 QQ Cookie');
-  setQQCookie(cookie);
-  if (!qqCookie.uin) throw new Error('QQ Cookie 中没有 uin/wxuin，请重新抓取 QQ Cookie');
+  const parsed = parseCookie(cookie);
+  if (!parsed.uin) throw new Error('QQ Cookie 中没有 uin/wxuin，请重新抓取 QQ Cookie');
+  return parsed;
 }
 
-function setQQCookie(cookie) {
-  qqCookie = parseCookie(cookie);
-}
-
-function parseCookie(cookie) {
+export function parseCookie(cookie) {
   const result = {};
   for (const part of String(cookie || '').split(';')) {
     const trimmed = part.trim();

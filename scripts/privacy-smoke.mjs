@@ -26,6 +26,10 @@ const ALLOWED_SECRET_VALUES = new Set([
 
 const SECRET_ASSIGNMENTS = [
   { name: 'DEEPSEEK_API_KEY', pattern: /\bDEEPSEEK_API_KEY[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
+  { name: 'AI_API_KEY', pattern: /\bAI_API_KEY[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
+  { name: 'BARK_URL', pattern: /\bBARK_URL[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
+  { name: 'APPLE_DEVELOPER_TOKEN', pattern: /\bAPPLE_DEVELOPER_TOKEN[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
+  { name: 'MUSIC_LIKES_SYNC_ACCESS_TOKEN', pattern: /\bMUSIC_LIKES_SYNC_ACCESS_TOKEN[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
   { name: 'MUSIC_U', pattern: /\bMUSIC_U[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
   { name: 'qm_keyst', pattern: /\bqm_keyst[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
   { name: 'qqmusic_key', pattern: /\bqqmusic_key[ \t]*=[ \t]*([^\r\n\s"'`;]*)/giu },
@@ -134,7 +138,7 @@ function forbiddenPathReason(filePath) {
   if (filePath.startsWith('data/')) return 'local runtime state';
   if (filePath.startsWith('reports/')) return 'generated report output';
   if (filePath.includes('-edge-profile')) return 'browser profile';
-  if (/\.(bak|cookie|db|jsonl|log|ndjson|sqlite|tmp)$/iu.test(filePath)) return 'local generated artifact';
+  if (/\.(bak|cookie|db|jsonl|key|log|ndjson|sqlite|tmp|token|url)$/iu.test(filePath)) return 'local generated artifact';
   return '';
 }
 

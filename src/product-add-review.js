@@ -1,3 +1,40 @@
+import { applySyncSuggestionSafety, buildSyncReviewBatch, requestDeepSeekSyncReview } from './sync-ai.js';
+
+// Deliberately ignore saved suggestions. Only the current request's exact candidate set is eligible.
+export async function autoApplyAiAdditionReviews(plan, provider, options) {
+  const eligible = (plan?.operations || []).filter((operation) => operation.targetPlatform === 'qq'
+    && operation.action === 'add' && operation.status === 'needs_review' && !operation.blockedReason
+    && operation.resolution?.reason !== 'target_catalog_search_incomplete'
+    && operation.candidateTrack && operation.candidateTrack.audioQuality?.playable !== false
+    && (operation.resolvedScore || operation.score));
+  if (!eligible.length) return null;
+  const size = Math.max(1, Math.min(50, Number(provider.batchSize) || 12));
+  const approved = new Map();
+  for (let offset = 0; offset < eligible.length; offset += size) {
+    const items = eligible.slice(offset, offset + size).map(productAddOperationToReviewItem);
+    const result = await (options.requestReview || requestDeepSeekSyncReview)({ ...provider, items });
+    const batch = buildSyncReviewBatch(items);
+    for (const item of batch.items) {
+      const decisions = result.decisions.filter((row) => row.itemId === item.item_id);
+      if (decisions.length !== 1) continue;
+      const suggestion = applySyncSuggestionSafety(decisions[0], item);
+      if (suggestion.safety?.guarded || suggestion.recommendedAction !== 'add'
+        || !Number.isFinite(suggestion.confidence) || suggestion.confidence < options.minConfidence
+        || item.algorithm_score?.versionCueConflict || item.algorithm_score?.isrcConflict) continue;
+      approved.set(item.item_id, { confidence: suggestion.confidence, batchId: result.batchId });
+    }
+  }
+  if (!approved.size) return plan;
+  return { ...plan, operations: plan.operations.map((operation) => {
+    const suggestion = approved.get(operation.id);
+    if (!suggestion) return operation;
+    return options.accept(operation, {
+      action: 'accept_candidate', source: 'ai_auto', aiBatchId: suggestion.batchId,
+      aiConfidence: suggestion.confidence, aiModel: provider.model,
+    });
+  }) };
+}
+
 export function buildProductAddReviewItems(plan, options = {}) {
   const targets = new Set(normalizeTargets(options.targets));
   const requested = new Set(normalizeIds(options.operationIds));

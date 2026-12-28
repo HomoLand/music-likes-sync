@@ -1,7 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { barkConfig, barkUrl, getBark, notifyAutoSync, saveBark, testBark } from './notify-bark.js';
+import { qualitySummary } from './qq-quality.js';
 import {
   assessAppleAutoSyncCapture,
   appendAutoSyncRun,
@@ -28,7 +31,7 @@ import { alignAudioMedia } from './audio-alignment.js';
 import { buildMatchEvidence, compactTrackForAi } from './evidence.js';
 import { enrichAppleSnapshotWithMusicBrainz } from './metadata/musicbrainz.js';
 import { enrichAppleSnapshotWithStorefrontAliases } from './metadata/apple-storefronts.js';
-import { compareAppleToPlatform } from './match.js';
+import { classifyTrackCandidates, compareAppleToPlatform } from './match.js';
 import { guardTargetIdentityCollisions } from './match-audit.js';
 import { buildMirrorRunIdentity, executeMirrorSyncPlan } from './mirror-apply.js';
 import { requestDeepSeekMirrorReview } from './mirror-ai.js';
@@ -101,14 +104,17 @@ import {
 } from './providers/netease.js';
 import {
   addQQTracksToPlaylist,
+  listQQPlaylists,
+  parseCookie,
   removeQQTracksFromPlaylist,
   resolveQQTrackMedia,
   searchQQTracks,
 } from './providers/qq.js';
-import { getAppleCatalogCacheStats, resolveAppleTrackMedia } from './providers/apple.js';
+import { APPLE_DEV_TOKEN_CACHE, fetchAppleLikedViaHttp, verifyAppleUserToken, getAppleCatalogCacheStats, resolveAppleTrackMedia } from './providers/apple.js';
 import { trackArtworkUrl } from './track-media.js';
 import {
   attachProductAddReviewResult,
+  autoApplyAiAdditionReviews,
   buildProductAddReviewItems,
 } from './product-add-review.js';
 import {
@@ -154,15 +160,22 @@ import {
   writeText,
 } from './utils.js';
 
+export const PRODUCT_VERSION = '0.2.0';
 const require = createRequire(import.meta.url);
 const PLATFORMS = ['apple', 'qq', 'netease'];
 const WRITABLE_PLATFORMS = ['apple', 'qq', 'netease'];
+const PRODUCT_PLATFORMS = ['apple', 'qq'];
 let activeProductAutoSyncPromise = null;
-let syncBackupMutationQueue = Promise.resolve();
-let productIdentityDecisionMutationQueue = Promise.resolve();
 const productMediaCache = new Map();
 
 export const FILES = {
+  appleToken: path.join(DATA_DIR, 'apple.token'),
+  appleDevTokenCache: APPLE_DEV_TOKEN_CACHE,
+  appleHealth: path.join(DATA_DIR, 'apple-health.json'),
+  qqHealth: path.join(DATA_DIR, 'qq-health.json'),
+  aiKey: path.join(DATA_DIR, 'ai.key'),
+  barkConfig, barkUrl,
+  deletionGrant: path.join(DATA_DIR, 'deletion-confirmation.json'),
   appleJson: path.join(DATA_DIR, 'apple.json'),
   qqJson: path.join(DATA_DIR, 'qq.json'),
   neteaseJson: path.join(DATA_DIR, 'netease.json'),
@@ -204,7 +217,72 @@ export const FILES = {
   writePlanBackupsDir: path.join(DATA_DIR, 'write-plan-backups'),
 };
 
+const transaction = new AsyncLocalStorage();
+let writeTail = Promise.resolve();
+let migrated = false;
+
+// Nested workflows inherit the transaction, never enqueue behind themselves.
+export function withProductWrite(work, acquire = acquireRunLock) {
+  if (transaction.getStore()?.active) return work();
+  const run = writeTail.then(async () => {
+    let lock;
+    try {
+      lock = await acquire(FILES.autoSyncLock);
+    } catch (error) {
+      if (error instanceof RunLockError || error?.code === 'RUN_LOCKED') throw productHttpError(409, '另一进程正在执行同步任务。');
+      throw error;
+    }
+    const owner = { active: true };
+    try {
+      return await transaction.run(owner, work);
+    } finally {
+      owner.active = false;
+      await lock?.release?.();
+    }
+  });
+  writeTail = run.catch(() => {});
+  return run;
+}
+
+export async function ensureSingleTargetQQMigration() {
+  return withProductWrite(async () => {
+    const [policy, settings, preview] = await Promise.all([FILES.syncPolicy, FILES.autoSync, FILES.syncPreview].map(readJsonIfExists));
+    const single = (targets) => Array.isArray(targets) && targets.length === 1 && targets[0] === 'qq';
+    if (policy && (policy.policy !== 'canonical_mirror' || policy.source?.platform !== 'apple'
+      || !single(policy.targets) || policy.participants?.join(',') !== 'apple,qq')) {
+      await writeJson(FILES.syncPolicy, {
+        version: 1, updatedAt: new Date().toISOString(), deletionPolicy: 'ask', ...policy,
+        policy: 'canonical_mirror', source: { platform: 'apple' }, targets: ['qq'], participants: ['apple', 'qq'],
+      });
+    }
+    if (settings && !single(settings.targets)) {
+      const next = { ...defaultAutoSyncState(), ...settings, targets: ['qq'] };
+      if (next.enabled && !next.nextRunAt) next.nextRunAt = nextAutoSyncRunAt(next);
+      await writeJson(FILES.autoSync, next);
+    }
+    if (preview && ((preview.targets && !single(preview.targets)) || (preview.policy && preview.policy !== 'canonical_mirror')
+      || preview.participants?.includes('netease') || preview.target?.platform === 'netease' || preview.target === 'netease'
+      || preview.source?.platform === 'netease' || preview.addResolution?.targets?.netease
+      || preview.operations?.some((op) => op.targetPlatform && op.targetPlatform !== 'qq'))) {
+      await fs.rm(FILES.syncPreview, { force: true });
+    }
+    migrated = true;
+  });
+}
+
+async function productWrite(work, acquire) {
+  return withProductWrite(async () => {
+    if (!migrated) await ensureSingleTargetQQMigration();
+    return work();
+  }, acquire);
+}
+
+export const updateBarkSettings = (options) => withProductWrite(() => saveBark(options));
+export const sendBarkTest = () => withProductWrite(testBark);
+export function isAutoSyncRunning() { return Boolean(activeProductAutoSyncPromise); }
+
 export async function importAppleContent(content, source = 'web-upload') {
+  if (!transaction.getStore()?.active) return withProductWrite(() => importAppleContent(content, source));
   await ensureDirs();
   const apple = parseAppleText(content, source);
   await writeJson(FILES.appleJson, apple);
@@ -212,6 +290,7 @@ export async function importAppleContent(content, source = 'web-upload') {
 }
 
 export async function importAppleUrl(url, options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => importAppleUrl(url, options));
   await ensureDirs();
   const appleCookie = normalizeCookie(options.appleCookie) || await readTextIfExists(FILES.appleCookie);
   const apple = await loadApplePlaylistUrl(url, { cookie: appleCookie });
@@ -220,6 +299,7 @@ export async function importAppleUrl(url, options = {}) {
 }
 
 export async function importAppleRows(rows, source = 'apple-browser', options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => importAppleRows(rows, source, options));
   await ensureDirs();
   let apple = buildAppleSnapshotFromTracks(rows, source);
   if (!apple.tracks.length) {
@@ -239,21 +319,23 @@ export async function importAppleRows(rows, source = 'apple-browser', options = 
     apple = enriched.snapshot;
   }
   await writeJson(FILES.appleJson, apple);
+  await appleHealth('ready');
   return apple;
 }
 
 export async function saveCookies({ appleCookie, qqCookie, neteaseCookie }) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveCookies({ appleCookie, qqCookie, neteaseCookie }));
   await ensureDirs();
   if (appleCookie !== undefined) {
     await writeTextIfChanged(FILES.appleCookie, normalizeCookie(appleCookie));
   }
   if (qqCookie !== undefined) {
-    await writeTextIfChanged(FILES.qqCookie, normalizeCookie(qqCookie));
+    if (await writeTextIfChanged(FILES.qqCookie, normalizeCookie(qqCookie))) await fs.rm(FILES.qqHealth, { force: true });
   }
   if (neteaseCookie !== undefined) {
     await writeTextIfChanged(FILES.neteaseCookie, normalizeCookie(neteaseCookie));
   }
-  return getState();
+  return getState({ product: neteaseCookie === undefined });
 }
 
 export async function createNeteaseQrLogin() {
@@ -300,16 +382,22 @@ function qrStatusText(code) {
 }
 
 export async function fetchPlatformSnapshots(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => fetchPlatformSnapshots(options));
   await ensureDirs();
   let qqCookie = await readTextIfExists(FILES.qqCookie);
-  const neteaseCookie = await readTextIfExists(FILES.neteaseCookie);
+  const neteaseCookie = options.netease === false ? null : await readTextIfExists(FILES.neteaseCookie);
 
   if (options.qq !== false && options.refreshBrowserCredential === true) {
     try {
       const refreshed = await refreshQQMusicBrowserCredential();
       if (refreshed?.cookie) {
-        qqCookie = normalizeCookie(refreshed.cookie);
-        await writeTextIfChanged(FILES.qqCookie, qqCookie);
+        const normalized = normalizeCookie(refreshed.cookie);
+        const existingUin = parseCookie(qqCookie).uin;
+        const refreshedUin = parseCookie(normalized).uin;
+        if (refreshedUin && (!existingUin || refreshedUin === existingUin)) {
+          qqCookie = normalized;
+          await writeTextIfChanged(FILES.qqCookie, qqCookie);
+        }
       }
     } catch {
       // Fall back to the last saved credential; the provider request below remains the authority.
@@ -318,13 +406,16 @@ export async function fetchPlatformSnapshots(options = {}) {
 
   const result = {};
   if (options.qq !== false) {
-    result.qq = qqCookie
-      ? await fetchQQ(qqCookie, {
-        uin: options.qqUin,
-        playlistId: options.qqPlaylistId,
-      })
-      : skippedSnapshot('qq', '未提供 QQ 音乐 cookie');
-    await writeJson(FILES.qqJson, result.qq);
+    try {
+      result.qq = qqCookie?.trim()
+        ? await fetchQQ(qqCookie, { uin: options.qqUin, playlistId: options.qqPlaylistId })
+        : skippedSnapshot('qq', '未提供 QQ 音乐 cookie');
+    } catch (error) {
+      if (/未登录|登录失效|401|403|1000|没有 uin|privacy error/.test(formatErrorMessage(error))) await cacheQQHealth(qqCookie, 'expired');
+      throw new Error('QQ 音乐读取失败，请检查登录状态或网络。');
+    }
+    if (!result.qq.skipped) await writeJson(FILES.qqJson, result.qq);
+    await cacheQQHealth(qqCookie, result.qq.skipped ? 'expired' : 'ready', '我喜欢', result.qq.tracks.length);
   }
 
   if (options.netease !== false) {
@@ -341,6 +432,7 @@ export async function fetchPlatformSnapshots(options = {}) {
 }
 
 export async function enrichAppleMetadata(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => enrichAppleMetadata(options));
   await ensureDirs();
   const apple = await readJsonIfExists(FILES.appleJson);
   if (!apple) throw new Error('缺少 Apple 快照，请先抓取 Apple Music。');
@@ -513,7 +605,7 @@ export async function generateAiSuggestions(options = {}) {
 
   const aiProvider = await resolveWorkflowAiProvider(options);
   const result = await requestDeepSeekReview({
-    apiKey: aiProvider.apiKey,
+    ...aiProvider,
     model: aiProvider.model,
     items: itemsPayload.items,
     thinking: options.thinking !== false,
@@ -558,6 +650,7 @@ export async function generateAiSuggestions(options = {}) {
 }
 
 export async function saveUnifiedDecision(input = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveUnifiedDecision(input));
   await ensureDirs();
   const decisions = await readDecisionState();
   const now = new Date().toISOString();
@@ -613,6 +706,7 @@ export async function saveUnifiedDecision(input = {}) {
 }
 
 export async function applyAiSuggestions(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => applyAiSuggestions(options));
   await ensureDirs();
   const suggestions = await readAiSuggestionState();
   const decisions = await readDecisionState();
@@ -717,6 +811,7 @@ export async function generateWritePlan(options = {}) {
 }
 
 export async function generateMirrorSyncPlan(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => generateMirrorSyncPlan(options));
   await ensureDirs();
   const plan = await buildCurrentMirrorPlan(options);
   await writeJson(FILES.mirrorPlan, plan);
@@ -724,6 +819,7 @@ export async function generateMirrorSyncPlan(options = {}) {
 }
 
 export async function checkMirrorConvergence(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => checkMirrorConvergence(options));
   await ensureDirs();
   const currentPlan = await readJsonIfExists(FILES.mirrorPlan);
   if (!currentPlan) throw productHttpError(409, '缺少 Apple 可信源镜像计划，请先生成 mirror plan。');
@@ -767,33 +863,138 @@ export async function checkMirrorConvergence(options = {}) {
   };
 }
 
+function maskUin(uin = '') {
+  return uin.length > 4 ? `${uin.slice(0, 2)}****${uin.slice(-2)}` : uin ? '****' : '';
+}
+
+async function cacheQQHealth(cookie, status, playlistName = '', trackCount = 0) {
+  const { uin } = parseCookie(cookie);
+  if (!uin) status = 'missing';
+  const health = {
+    status, checkedAt: new Date().toISOString(), uinMasked: maskUin(uin), playlistName, trackCount,
+    error: status === 'ready' ? '' : status === 'missing' ? '请先连接 QQ 音乐。' : 'QQ 音乐登录失效，请重新连接。',
+  };
+  await writeJson(FILES.qqHealth, health);
+  return health;
+}
+
+export async function checkQQHealth() {
+  return withProductWrite(async () => {
+    const cookie = await readTextIfExists(FILES.qqCookie);
+    if (!parseCookie(cookie).uin) return cacheQQHealth(cookie, 'missing');
+    try {
+      const playlists = await listQQPlaylists(cookie);
+      const liked = playlists.find((item) => item.dirid === '201') || playlists.find((item) => item.isLiked);
+      return cacheQQHealth(cookie, liked ? 'ready' : 'expired', liked?.name, liked?.songCount);
+    } catch (error) {
+      if (/timeout|fetch failed|HTTP 5\d\d/i.test(formatErrorMessage(error))) throw productHttpError(502, 'QQ 音乐暂时不可达。');
+      return cacheQQHealth(cookie, 'expired');
+    }
+  });
+}
+
+async function runtimeValidation() {
+  const [cookie, health] = await Promise.all([readTextIfExists(FILES.qqCookie), readJsonIfExists(FILES.qqHealth)]);
+  const { uin } = parseCookie(cookie);
+  const status = !uin ? 'missing' : health?.status === 'expired' ? 'expired' : 'ready';
+  return { targets: { qq: { status, ok: status === 'ready', validatedAt: health?.checkedAt || '', uinMasked: maskUin(uin) } } };
+}
+
+async function readQQQualityTracks() {
+  const snapshot = await readJsonIfExists(FILES.qqJson);
+  return (snapshot?.tracks || []).map((track) => normalizeTrack(track, 'qq'));
+}
+
+export async function getQualityAudit() {
+  const tracks = await readQQQualityTracks();
+  return {
+    summary: qualitySummary(tracks),
+    unplayable: tracks.filter((track) => track.audioQuality?.playable === false).map(productTrackSummary),
+    lowQuality: tracks.filter((track) => [1, 2].includes(track.audioQuality?.rank)).map(productTrackSummary),
+  };
+}
+
+export async function scanQualityUpgrades(options = {}) {
+  const cookie = await readTextIfExists(FILES.qqCookie);
+  if (!parseCookie(cookie).uin) throw productHttpError(409, '请先连接 QQ 音乐。');
+  const tracks = await readQQQualityTracks();
+  const ids = new Set(normalizeOperationIds(options.trackIds));
+  const selected = tracks.filter((track) => (!ids.size || ids.has(track.id) || ids.has(track.mid)) && track.audioQuality.rank < 7)
+    .sort((a, b) => a.audioQuality.rank - b.audioQuality.rank)
+    .slice(0, clampPositiveInteger(options.limit, 20, 100));
+  const upgrades = [];
+  for (const track of selected) {
+    const results = await searchQQTracks(cookie, `${track.title} ${track.artist}`);
+    const candidates = results.filter((item) => !(track.id && item.id === track.id || track.mid && item.mid === track.mid));
+    const decision = classifyTrackCandidates(track, candidates, { preferHighQuality: true, allowAmbiguousFingerprint: true });
+    const candidate = decision.best?.track;
+    const score = decision.best?.score;
+    if (decision.status === 'match' && (score.recordingFingerprint || score.isrc === 1)
+      && candidate.audioQuality.playable === true && candidate.audioQuality.rank > track.audioQuality.rank) {
+      upgrades.push({ current: productTrackSummary(track), candidate: productTrackSummary(candidate), score: decision.best.score.total });
+    }
+  }
+  const audit = await getQualityAudit();
+  const byId = new Map(upgrades.map(({ current, candidate }) => [current.mid || current.id, candidate]));
+  const annotate = (track) => ({ ...track, upgradeCandidate: byId.get(track.mid || track.id) || null });
+  return {
+    scanned: selected.length, upgrades, upgradesFound: upgrades.length,
+    audit: { ...audit, scannedAt: new Date().toISOString(), unplayable: audit.unplayable.map(annotate), lowQuality: audit.lowQuality.map(annotate) },
+  };
+}
+
 export async function getProductAppState() {
-  await ensureDirs();
-  const [state, syncPolicy, syncPreview, syncTombstones, syncBaseline, aiProvider, liveValidation, autoSync] = await Promise.all([
-    getState(),
+  if (!migrated) await ensureSingleTargetQQMigration();
+  const snapshotsPromise = readProductSnapshots();
+  const [snapshots, syncPolicy, syncPreview, syncTombstones, syncBaseline, aiProvider, liveValidation, autoSync,
+    appleHealth, qqHealth, token, runs, backups, bark] = await Promise.all([
+    snapshotsPromise,
     readSyncPolicyState(),
     readJsonIfExists(FILES.syncPreview),
     readSyncTombstoneState(),
     readJsonIfExists(FILES.syncBaseline),
     getProductAiProviderState(),
-    getProductLiveValidationState(),
-    getProductAutoSyncState(),
+    runtimeValidation(), getProductAutoSyncState({ snapshots: snapshotsPromise }),
+    readJsonIfExists(FILES.appleHealth), readJsonIfExists(FILES.qqHealth), readTextIfExists(FILES.appleToken),
+    readSyncRunLog(), readSyncBackupState(), getBark(),
   ]);
-
+  const state = {
+    apple: summarizeSnapshot(snapshots.apple), qq: summarizeSnapshot(snapshots.qq),
+    hasAppleCookie: Boolean(token?.trim()), hasQqCookie: Boolean(liveValidation.targets.qq.uinMasked),
+    sync: { policyRuns: summarizeSyncRunLog(runs), lastPolicyRun: runs.runs?.[0] },
+  };
   return {
-    platforms: ['apple', 'qq', 'netease'].map((platform) => productPlatformState(platform, state)),
-    syncMode: productSyncModeState(syncPolicy),
+    version: PRODUCT_VERSION,
+    accessControl: { enabled: Boolean(process.env.MUSIC_LIKES_SYNC_ACCESS_TOKEN?.trim()), authenticated: true },
+    authEnabled: Boolean(process.env.MUSIC_LIKES_SYNC_ACCESS_TOKEN?.trim()),
+    platforms: PRODUCT_PLATFORMS.map((platform) => {
+      const apple = platform === 'apple';
+      const health = apple ? appleHealth : qqHealth;
+      const item = productPlatformState(platform, state);
+      const status = apple
+        ? health?.status || (state.hasAppleCookie ? 'ready' : item.trackCount > 0 ? 'needs_attention' : 'missing')
+        : liveValidation.targets.qq.status;
+      return {
+        ...item, platform, role: apple ? 'source' : 'target', connected: status === 'ready', status,
+        tracks: item.trackCount, fetchedAt: item.lastReadAt, healthCheckedAt: health?.checkedAt || '', healthMessage: health?.error || '',
+        writable: !apple && status === 'ready', accountLabel: apple ? '' : liveValidation.targets.qq.uinMasked,
+        ...(apple ? { tokenSaved: state.hasAppleCookie, authMode: state.hasAppleCookie ? 'http-token' : (item.trackCount > 0 ? 'snapshot' : 'none') }
+          : { uinMasked: liveValidation.targets.qq.uinMasked, playlistName: health?.playlistName || '我喜欢', qualitySummary: qualitySummary(snapshots.qq?.tracks) }),
+      };
+    }),
+    syncMode: { ...productSyncModeState(syncPolicy), label: 'Apple Music → QQ 音乐' },
     latestPreview: summarizeProductPreview(syncPreview),
     baseline: summarizeProductBaseline(syncBaseline),
     deletionConfirmations: summarizeProductTombstones(syncTombstones),
     syncRuns: summarizeProductSyncRuns(state.sync?.policyRuns),
     lastSyncRun: summarizeProductSyncRun(state.sync?.lastPolicyRun),
-    nextAction: productNextAction(syncPreview, syncPolicy),
-    ai: {
-      configured: Boolean(aiProvider.configured || state.ai?.hasEnvKey),
-      model: aiProvider.model || state.ai?.model || '',
-      provider: aiProvider,
-    },
+    nextAction: productNextAction(syncPreview),
+    ai: aiProvider, bark, backupsCount: backups.backups.length,
+    recentActivity: autoSync.history.map((run) => ({
+      id: run.id, kind: 'auto_sync', status: run.status, title: ({ completed: '自动同步完成', failed: '自动同步失败', partial: '自动同步部分完成', attention: '自动同步待处理' })[run.status] || '自动同步',
+      detail: run.message, timestamp: run.completedAt, repeatCount: 1, addedCount: run.additions.succeeded || 0,
+      reviewCount: run.preview.needsConfirmation || 0, deletionSignals: run.deletionSignals,
+    })),
     validation: {
       live: liveValidation,
     },
@@ -815,8 +1016,9 @@ export async function getProductSyncBackups(options = {}, dependencies = {}) {
 }
 
 export async function createProductSyncBackup(options = {}, dependencies = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => createProductSyncBackup(options, dependencies), dependencies.acquireLock);
   await (dependencies.ensureDirs || ensureDirs)();
-  const targets = normalizeProductTargets(options.targets || ['qq', 'netease']);
+  const targets = normalizeProductTargets(options.targets || ['qq']);
   const snapshots = options.snapshots || await loadProductBackupSnapshots(targets, options, dependencies);
   const unavailable = targets.filter((target) => !snapshots?.[target] || snapshots[target].skipped);
   if (unavailable.length) {
@@ -847,6 +1049,7 @@ export async function createProductSyncBackup(options = {}, dependencies = {}) {
 }
 
 export async function restoreProductSyncBackup(options = {}, dependencies = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => restoreProductSyncBackup(options, dependencies), dependencies.acquireLock);
   await (dependencies.ensureDirs || ensureDirs)();
   const state = await (dependencies.readBackupState || readSyncBackupState)();
   const backupId = String(options.backupId || '').trim();
@@ -952,6 +1155,7 @@ export async function restoreProductSyncBackup(options = {}, dependencies = {}) 
 }
 
 export async function getProductAutoSyncState(options = {}) {
+  if (!migrated) await ensureSingleTargetQQMigration();
   await ensureDirs();
   const state = await readAutoSyncState();
   const log = await readAutoSyncRunLog();
@@ -967,9 +1171,14 @@ export async function getProductAutoSyncState(options = {}) {
 }
 
 export async function saveProductAutoSyncSettings(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => saveProductAutoSyncSettings(options));
   await ensureDirs();
   const current = await readAutoSyncState();
-  const state = normalizeAutoSyncState(options, current);
+  const changes = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  if (changes.aiAutoResolve === true && (changes.aiAutoResolveConsent ?? current.aiAutoResolveConsent) !== true) {
+    throw productHttpError(400, '启用 AI 自动裁决前必须明确同意发送候选证据。');
+  }
+  const state = normalizeAutoSyncState({ ...changes, targets: ['qq'] }, current);
   const readiness = await evaluateProductAutoSyncReadiness(state);
   if (state.enabled && !readiness.ok) {
     throw productHttpError(409, `自动同步尚不能启用：${readiness.reasons.map((reason) => reason.message).join('；')}`);
@@ -983,28 +1192,11 @@ export async function runProductAutoSync(options = {}, dependencies = {}) {
   if (activeProductAutoSyncPromise) {
     throw productHttpError(409, '自动同步任务正在运行，请等待本次任务结束。');
   }
-  activeProductAutoSyncPromise = runProductAutoSyncWithLock(options, dependencies);
+  activeProductAutoSyncPromise = productWrite(() => performProductAutoSync(options, dependencies), dependencies.acquireAutoSyncLock);
   try {
     return await activeProductAutoSyncPromise;
   } finally {
     activeProductAutoSyncPromise = null;
-  }
-}
-
-async function runProductAutoSyncWithLock(options = {}, dependencies = {}) {
-  let lock;
-  try {
-    lock = await (dependencies.acquireAutoSyncLock || acquireRunLock)(FILES.autoSyncLock);
-  } catch (error) {
-    if (error instanceof RunLockError || error?.code === 'RUN_LOCKED') {
-      throw productHttpError(409, '另一项自动同步任务正在运行，请等待本次任务结束。');
-    }
-    throw error;
-  }
-  try {
-    return await performProductAutoSync(options, dependencies);
-  } finally {
-    await lock?.release?.();
   }
 }
 
@@ -1029,6 +1221,7 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
     dryRun: options.dryRun === true || !executeAdditions,
     message: '',
     snapshotRefresh: {},
+    warnings: [],
     preview: {},
     additions: { requested: 0, succeeded: 0, failed: 0, blocked: 0 },
     deletionSignals: 0,
@@ -1050,7 +1243,7 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
       const apple = await (dependencies.refreshAppleSnapshot || refreshAppleSnapshotForAutoSync)();
       baseRun.snapshotRefresh.apple = { status: 'refreshed', count: apple.tracks?.length || 0, fetchedAt: apple.fetchedAt || '' };
     } catch (error) {
-      const message = safeAutoSyncMessage(formatErrorMessage(error));
+      const message = error.httpStatus ? safeAutoSyncMessage(error.message) : '无法完整读取喜爱歌曲。';
       baseRun.snapshotRefresh.apple = { status: 'failed', message };
       refreshFailures.push({ code: 'apple_refresh_failed', platform: 'apple', message: `Apple Music 刷新失败：${message}` });
     }
@@ -1067,7 +1260,7 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
       });
       for (const target of state.targets) {
         const snapshot = snapshots[target];
-        const status = snapshot?.skipped ? 'failed' : 'refreshed';
+        const status = !snapshot || snapshot.skipped ? 'failed' : 'refreshed';
         baseRun.snapshotRefresh[target] = {
           status,
           count: snapshot?.tracks?.length || 0,
@@ -1083,8 +1276,9 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
         }
       }
     } catch (error) {
-      const message = safeAutoSyncMessage(formatErrorMessage(error));
-      refreshFailures.push({ code: 'target_refresh_failed', platform: '', message: `目标平台刷新失败：${message}` });
+      const message = 'QQ 音乐刷新失败，请检查登录状态或网络。';
+      baseRun.snapshotRefresh.qq = { status: 'failed', message };
+      refreshFailures.push({ code: 'target_refresh_failed', platform: 'qq', message });
     }
   } else {
     for (const target of state.targets) baseRun.snapshotRefresh[target] = { status: 'skipped' };
@@ -1094,7 +1288,7 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
   if (!readiness.ok) {
     return finishProductAutoSyncRun(state, {
       ...baseRun,
-      status: 'attention',
+      status: refreshFailures.length ? 'failed' : 'attention',
       message: readiness.reasons.map((reason) => reason.message).join('；'),
     });
   }
@@ -1108,11 +1302,44 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
       targets: state.targets,
       deletionPolicy: policyState.deletionPolicy || 'ask',
     });
-    const counts = preview.counts || {};
+    let plan = preview.plan || await readJsonIfExists(FILES.syncPreview);
+    const unresolved = (plan?.operations || []).filter((op) => op.action === 'add' && op.status === 'needs_resolution');
+    for (let offset = 0; offset < unresolved.length; offset += 200) {
+      plan = await (dependencies.resolveAdditions || resolveProductPolicyAdditions)(plan, {
+        targets: ['qq'], preferHighQuality: state.preferHighQuality, searchTracks: dependencies.searchTracks,
+        operationIds: unresolved.slice(offset, offset + 200).map((operation) => operation.id), limit: 200,
+      });
+    }
+    if (state.aiAutoResolve && state.aiAutoResolveConsent) {
+      try {
+        const provider = await resolveWorkflowAiProvider();
+        if (!provider.hasApiKey) baseRun.warnings.push('未配置 AI，保留人工复核。');
+        else {
+          const reviewed = await autoApplyAiAdditionReviews(plan, provider, {
+            minConfidence: state.aiMinConfidence, requestReview: dependencies.requestReview,
+            accept: applyProductAddDecisionToOperation,
+          });
+          if (!reviewed) baseRun.warnings.push('没有可交给 AI 复核的新增候选。');
+          else if (reviewed !== plan) {
+            const guarded = applyProductAddConflictGuards(reviewed).plan;
+            guarded.summary = { ...guarded.summary, ...summarizePolicyOperations(guarded.operations) };
+            assertValidState(validateSyncPreviewState(guarded), 'sync-preview');
+            await writeJson(FILES.syncPreview, guarded);
+            await persistProductAddState(guarded.operations);
+          }
+        }
+      } catch {
+        baseRun.warnings.push('AI 复核失败，继续执行确定性新增。');
+      }
+    }
+    plan = await readJsonIfExists(FILES.syncPreview) || plan;
+    const counts = plan ? productPreviewCounts(plan) : preview.counts || {};
+    const ready = (plan?.operations || []).filter((op) => op.action === 'add' && op.status === 'ready'
+      && op.resolvedTargetTrack && op.resolvedTargetTrack.audioQuality?.playable !== false);
     baseRun.preview = {
       previewId: preview.previewId || '',
       generatedAt: preview.generatedAt || '',
-      willAdd: Number(counts.will_add || 0),
+      willAdd: plan ? ready.length : Number(counts.will_add || 0),
       needsConfirmation: Number(counts.needs_confirmation || 0),
       mayDelete: Number(counts.may_delete || 0),
     };
@@ -1124,10 +1351,17 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
         targets: state.targets,
         dryRun: false,
         force: false,
-        resolve: true,
+        resolve: false,
+        operationIds: ready.map((operation) => operation.id),
         refreshAfterWrite: true,
       });
       baseRun.additions = summarizeAutoSyncAdditions(execution, baseRun.preview.willAdd);
+      const excluded = new Set((execution.results || [execution]).flatMap(({ addResult = {} }) => [
+        ...(addResult.missingIds || []), ...(addResult.unsupportedIds || []), ...(addResult.alreadyPresentIds || []),
+      ]).map(String));
+      const added = ready.map((op) => op.resolvedTargetTrack).filter((track) => !excluded.has(String(track.mid || track.id)));
+      if (added.length === baseRun.additions.succeeded) baseRun.additions.quality = qualitySummary(added);
+      if (execution.convergence?.status === 'refresh_failed') throw new Error('写入后刷新失败。');
       const convergenceResult = await (dependencies.checkConvergence || checkProductSyncConvergence)({
         targets: state.targets,
         refreshTarget: false,
@@ -1147,14 +1381,15 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
       || baseRun.preview.mayDelete > 0
       || baseRun.additions.failed > 0
       || baseRun.additions.blocked > 0;
-    baseRun.status = needsAttention ? 'attention' : 'completed';
+    baseRun.status = baseRun.additions.failed ? (baseRun.additions.succeeded ? 'partial' : 'failed')
+      : needsAttention ? 'attention' : 'completed';
     baseRun.message = autoSyncRunMessage(baseRun);
     return finishProductAutoSyncRun(state, baseRun);
   } catch (error) {
-    const message = safeAutoSyncMessage(formatErrorMessage(error));
+    const message = error.httpStatus ? safeAutoSyncMessage(error.message) : '平台请求或同步状态校验失败。';
     return finishProductAutoSyncRun(state, {
       ...baseRun,
-      status: 'failed',
+      status: baseRun.additions.succeeded ? 'partial' : 'failed',
       message: `自动同步失败：${message}`,
       error: message,
     });
@@ -1163,7 +1398,7 @@ async function performProductAutoSync(options = {}, dependencies = {}) {
 
 export async function getProductLiveValidationState(options = {}) {
   await ensureDirs();
-  const targets = normalizeProductTargets(options.targets || ['qq', 'netease'])
+  const targets = normalizeProductTargets(options.targets || ['qq'])
     .filter((target) => target !== 'apple');
   return getLiveValidationEvidence({
     ...options,
@@ -1174,6 +1409,7 @@ export async function getProductLiveValidationState(options = {}) {
 }
 
 export async function runProductLiveValidation(options = {}, dependencies = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => runProductLiveValidation(options, dependencies));
   await (dependencies.ensureDirs || ensureDirs)();
   const target = normalizeLiveValidationProductTarget(options.target);
   const confirm = String(options.confirm || '').trim();
@@ -1232,19 +1468,37 @@ export async function runProductLiveValidation(options = {}, dependencies = {}) 
 export async function getProductAiProviderState() {
   await ensureDirs();
   const state = await readAiProviderState();
-  const resolved = resolveAiProviderConfig(state);
+  const savedKey = (await readTextIfExists(FILES.aiKey))?.trim();
+  const envBase = resolveAiProviderConfig({}).baseUrl;
+  const targetBase = resolveAiProviderConfig(state).baseUrl;
+  const allowEnvKey = !savedKey && targetBase === envBase;
+  const resolved = resolveAiProviderConfig({ ...state, apiKey: savedKey || (allowEnvKey ? undefined : '') });
+  const effectiveHasKey = Boolean(savedKey || (allowEnvKey && resolveAiProviderConfig({}).hasApiKey));
   return {
-    ...sanitizeAiProviderConfig(resolved),
-    configured: Boolean(resolved.hasApiKey),
+    ...sanitizeAiProviderConfig({ ...resolved, hasApiKey: effectiveHasKey }),
+    hasSavedKey: Boolean(savedKey), hasEnvKey: resolveAiProviderConfig({}).hasApiKey,
+    apiKeySource: savedKey ? 'saved' : effectiveHasKey ? 'env' : '', thinking: resolved.enableThinking,
+    configured: effectiveHasKey,
     stateExists: Boolean(state.updatedAt),
     updatedAt: state.updatedAt || '',
   };
 }
 
 export async function saveProductAiProviderState(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveProductAiProviderState(options));
   await ensureDirs();
-  const state = buildAiProviderState(options);
+  const values = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  const current = await readAiProviderState();
+  const switched = values.provider && values.provider !== current.provider;
+  const state = buildAiProviderState({ ...(switched ? {} : current), ...values });
   assertValidState(validateAiProviderState(state), 'ai-provider-state');
+  const prevBase = resolveAiProviderConfig(current).baseUrl;
+  const nextBase = resolveAiProviderConfig(state).baseUrl;
+  if (options.clearApiKey === true || (prevBase !== nextBase && !options.apiKey?.trim())) {
+    await writeText(FILES.aiKey, '');
+  } else if (options.apiKey?.trim()) {
+    await writeText(FILES.aiKey, options.apiKey.trim());
+  }
   await writeJson(FILES.aiProviderState, state);
   return getProductAiProviderState();
 }
@@ -1259,6 +1513,7 @@ export async function testProductAiProvider(options = {}) {
     throw productHttpError(400, 'Missing AI provider API key. Set DEEPSEEK_API_KEY or pass an explicit local key for this test.');
   }
   const result = await testAiProviderJson({
+    savedConfig: await readAiProviderState(), apiKey: options.apiKey,
     providerConfig: aiProvider,
     fetchImpl: options.fetchImpl,
   });
@@ -1274,7 +1529,7 @@ export async function testProductAiProvider(options = {}) {
 
 export function getProductSyncModes() {
   return {
-    modes: listSyncPolicies().map((policy) => ({
+    modes: listSyncPolicies().filter((policy) => policy.id === 'canonical_mirror').map((policy) => ({
       id: policy.id,
       label: productPolicyLabel(policy.id),
       description: policy.description,
@@ -1288,11 +1543,12 @@ export function getProductSyncModes() {
 }
 
 export async function generateProductSyncPreview(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => generateProductSyncPreview(options));
   await ensureDirs();
-  const policy = String(options.mode || options.policy || 'canonical_mirror').trim();
-  const source = String(options.source || 'apple').trim();
-  const targetList = normalizeProductTargets(options.targets || options.target || ['qq']);
-  const participants = normalizeProductParticipants(options.platforms || [source, ...targetList]);
+  const policy = 'canonical_mirror';
+  const source = 'apple';
+  const targetList = ['qq'];
+  const participants = PRODUCT_PLATFORMS;
   const [snapshots, baseline, tombstones, reviewDecisions, identitySuggestions, addState] = await Promise.all([
     readProductSnapshots(),
     readJsonIfExists(FILES.syncBaseline),
@@ -1329,6 +1585,7 @@ export async function generateProductSyncPreview(options = {}) {
   if (policy === 'canonical_mirror') {
     plan = attachProductIdentityReviewSuggestions(plan, identitySuggestions);
   }
+  plan.previewId = `preview-${randomUUID()}`;
   const restoredAddState = attachProductAddState(plan, addState);
   if (restoredAddState.changed) {
     plan = {
@@ -1375,14 +1632,14 @@ export async function generateProductSyncPreview(options = {}) {
 
 export async function getProductSyncBaseline(options = {}) {
   await ensureDirs();
-  const [baseline, policyState, tombstones] = await Promise.all([
+  if (!migrated) await ensureSingleTargetQQMigration();
+  const [baseline, tombstones] = await Promise.all([
     readJsonIfExists(FILES.syncBaseline),
-    readSyncPolicyState(),
     readSyncTombstoneState(),
   ]);
   if (baseline) assertValidState(validateSyncBaselineState(baseline), 'sync-baseline');
   const snapshots = await readProductSnapshots();
-  const participants = normalizeProductParticipants(options.platforms || policyState.participants || ['apple', 'qq', 'netease']);
+  const participants = PRODUCT_PLATFORMS;
   const diff = baseline
     ? diffSnapshotsAgainstBaseline(snapshots, baseline, { platforms: participants })
     : null;
@@ -1395,9 +1652,10 @@ export async function getProductSyncBaseline(options = {}) {
 }
 
 export async function saveProductSyncBaseline(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => saveProductSyncBaseline(options));
   await ensureDirs();
   const policyState = await readSyncPolicyState();
-  const participants = normalizeProductParticipants(options.platforms || policyState.participants || ['apple', 'qq', 'netease']);
+  const participants = PRODUCT_PLATFORMS;
   const convergence = await assertProductBaselineConvergenceReady(options);
   const snapshots = await readProductSnapshots();
   assertProductSnapshotsAvailable(snapshots, participants);
@@ -1405,7 +1663,7 @@ export async function saveProductSyncBaseline(options = {}) {
   const baseline = buildSyncBaseline({
     snapshots,
     platforms: participants,
-    policy: options.policy || policyState.policy || 'union_convergence',
+    policy: policyState.policy || 'canonical_mirror',
     source: options.source || 'product-baseline-confirmation',
     savedAt,
   });
@@ -1455,19 +1713,13 @@ async function assertProductBaselineConvergenceReady(options = {}) {
 }
 
 async function activateManagedProductSync(options = {}) {
-  const requestedParticipants = normalizeProductParticipants(options.participants || ['apple', 'qq', 'netease']);
-  const participantTargets = requestedParticipants.filter((platform) => platform === 'qq' || platform === 'netease');
-  const targets = normalizeProductTargets(options.targets || participantTargets);
-  const participants = normalizeProductParticipants(['apple', ...requestedParticipants, ...targets]);
-  const missingTargets = targets.filter((target) => !participants.includes(target));
-  if (missingTargets.length) {
-    throw productHttpError(400, `启用后续自动同步前需要把目标平台加入参与平台：${missingTargets.map(targetLabel).join('、')}。`);
-  }
+  const participants = PRODUCT_PLATFORMS;
+  const targets = ['qq'];
   const updatedAt = options.updatedAt || new Date().toISOString();
   const policyState = {
     version: 1,
     updatedAt,
-    policy: 'managed_bidirectional',
+    policy: 'canonical_mirror',
     participants,
     source: { platform: 'apple' },
     targets,
@@ -1496,6 +1748,7 @@ async function activateManagedProductSync(options = {}) {
 }
 
 export async function saveProductTombstoneDecision(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => saveProductTombstoneDecision(options));
   await ensureDirs();
   const batchItems = Array.isArray(options.items)
     ? options.items
@@ -1507,6 +1760,15 @@ export async function saveProductTombstoneDecision(options = {}) {
   }
   const action = String(options.action || options.tombstoneAction || '').trim().toLowerCase();
   const plan = await readJsonIfExists(FILES.syncPreview);
+  const requestedPreviewId = String(options.previewId || '').trim();
+  const hasOperationId = Boolean(String(options.operationId || '').trim());
+  if (requestedPreviewId || hasOperationId) {
+    if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
+    assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+    if (!requestedPreviewId || requestedPreviewId !== productPreviewId(plan)) {
+      throw productHttpError(409, '同步预览已更新，请刷新列表后再处理取消红心决策。');
+    }
+  }
   const tombstonesBefore = await readSyncTombstoneState();
   const resolved = resolveProductTombstoneInput(options, plan, tombstonesBefore);
   if (action === 'confirm_global_delete') {
@@ -1544,6 +1806,15 @@ export async function saveProductTombstoneDecision(options = {}) {
 async function saveProductTombstoneDecisionBatch(options = {}, items = []) {
   const batchAction = String(options.action || options.tombstoneAction || '').trim().toLowerCase();
   const plan = await readJsonIfExists(FILES.syncPreview);
+  const batchPreviewId = String(options.previewId || '').trim();
+  const anyOperationId = items.some((item) => Boolean(String(item?.operationId || '').trim()));
+  if (batchPreviewId || anyOperationId) {
+    if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
+    assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+    if (!batchPreviewId || batchPreviewId !== productPreviewId(plan)) {
+      throw productHttpError(409, '同步预览已更新，请刷新列表后再批量处理取消红心决策。');
+    }
+  }
   let tombstones = await readSyncTombstoneState();
   const now = new Date().toISOString();
   const results = [];
@@ -1595,10 +1866,15 @@ async function saveProductTombstoneDecisionBatch(options = {}, items = []) {
 }
 
 export async function getProductSyncPreview(options = {}) {
+  if (!migrated) await ensureSingleTargetQQMigration();
   await ensureDirs();
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  const requestedPreviewId = String(options.previewId || '').trim();
+  if (requestedPreviewId && requestedPreviewId !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再翻页。');
+  }
   const tombstones = await readSyncTombstoneState();
   return productSyncPreviewPage(plan, tombstones, options);
 }
@@ -1692,6 +1968,7 @@ export async function resolveProductSyncMedia(options = {}, dependencies = {}) {
 }
 
 export async function resolveProductSyncAdditions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => resolveProductSyncAdditions(options));
   await ensureDirs();
   const [plan, policyState, reviewDecisions] = await Promise.all([
     readJsonIfExists(FILES.syncPreview),
@@ -1709,6 +1986,7 @@ export async function resolveProductSyncAdditions(options = {}) {
   const snapshots = await readProductSnapshots();
   const resolvedPlan = await resolveProductPolicyAdditions(plan, {
     ...options,
+    reviewDecisions,
     targets,
     snapshots,
   });
@@ -1740,6 +2018,7 @@ export async function resolveProductSyncAdditions(options = {}) {
 }
 
 export async function reviewProductAddCandidates(options = {}, dependencies = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => reviewProductAddCandidates(options, dependencies));
   await (dependencies.ensureDirs || ensureDirs)();
   if (options.consent !== true) {
     throw productHttpError(400, '使用 AI 复核前，需要明确同意发送当前候选的最小化歌曲证据。');
@@ -1759,7 +2038,7 @@ export async function reviewProductAddCandidates(options = {}, dependencies = {}
 
   const aiProvider = await resolveWorkflowAiProvider(options);
   const result = await (dependencies.requestReview || requestDeepSeekSyncReview)({
-    apiKey: aiProvider.apiKey,
+    ...aiProvider,
     model: aiProvider.model,
     baseUrl: aiProvider.baseUrl,
     thinking: options.thinking !== false,
@@ -1796,6 +2075,7 @@ export async function reviewProductAddCandidates(options = {}, dependencies = {}
 }
 
 export async function reviewProductIdentityCandidates(options = {}, dependencies = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => reviewProductIdentityCandidates(options, dependencies));
   await (dependencies.ensureDirs || ensureDirs)();
   if (options.consent !== true) {
     throw productHttpError(400, '使用 AI 复核前，需要明确同意发送当前两个平台版本的最小化歌曲证据。');
@@ -1803,6 +2083,9 @@ export async function reviewProductIdentityCandidates(options = {}, dependencies
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  if (!String(options.previewId || '').trim() || String(options.previewId).trim() !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再做版本判断。');
+  }
   if (plan.policy !== 'canonical_mirror') {
     throw productHttpError(409, '跨平台版本判断目前只用于 Apple Music 可信源同步。');
   }
@@ -1819,7 +2102,7 @@ export async function reviewProductIdentityCandidates(options = {}, dependencies
 
   const aiProvider = await resolveWorkflowAiProvider(options);
   const result = await (dependencies.requestReview || requestDeepSeekMirrorReview)({
-    apiKey: aiProvider.apiKey,
+    ...aiProvider,
     model: aiProvider.model,
     baseUrl: aiProvider.baseUrl,
     thinking: options.thinking !== false,
@@ -1862,17 +2145,14 @@ export async function reviewProductIdentityCandidates(options = {}, dependencies
 }
 
 export async function applyProductIdentityDecision(options = {}) {
-  const task = () => performProductIdentityDecision(options);
-  const pending = productIdentityDecisionMutationQueue.then(task, task);
-  productIdentityDecisionMutationQueue = pending.catch(() => undefined);
-  return pending;
-}
-
-async function performProductIdentityDecision(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => applyProductIdentityDecision(options));
   await ensureDirs();
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  if (!String(options.previewId || '').trim() || String(options.previewId).trim() !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再做版本判断。');
+  }
   if (plan.policy !== 'canonical_mirror') {
     throw productHttpError(409, '跨平台版本判断目前只用于 Apple Music 可信源同步。');
   }
@@ -1952,6 +2232,7 @@ async function performProductIdentityDecision(options = {}) {
 }
 
 export async function applyProductIdentityAiSuggestions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => applyProductIdentityAiSuggestions(options));
   await ensureDirs();
   const expected = 'APPLY HIGH CONFIDENCE AI IDENTITY DRAFTS';
   if (String(options.confirmText || '').trim().toUpperCase() !== expected) {
@@ -1960,6 +2241,9 @@ export async function applyProductIdentityAiSuggestions(options = {}) {
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  if (!String(options.previewId || '').trim() || String(options.previewId).trim() !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再做版本判断。');
+  }
   if (plan.policy !== 'canonical_mirror') {
     throw productHttpError(409, 'AI 身份建议批量采纳目前只用于 Apple Music 可信源同步。');
   }
@@ -1968,7 +2252,7 @@ export async function applyProductIdentityAiSuggestions(options = {}) {
   const decisions = await readMirrorDecisionState();
   const threshold = normalizeApplyThreshold(options.threshold ?? 0.9);
   const requested = new Set(normalizeOperationIds(options.operationIds));
-  const targets = new Set(normalizeProductTargets(options.targets || plan.targets || ['qq', 'netease']));
+  const targets = new Set(normalizeProductTargets(options.targets || plan.targets || ['qq']));
   const now = new Date().toISOString();
   const batchId = `product-identity-ai-approval-${now.replace(/[:.]/g, '-')}`;
   const stats = {
@@ -2056,6 +2340,7 @@ export async function applyProductIdentityAiSuggestions(options = {}) {
 }
 
 export async function applyProductAddAiSuggestions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => applyProductAddAiSuggestions(options));
   await ensureDirs();
   const expected = 'APPLY HIGH CONFIDENCE AI ADD DRAFTS';
   if (String(options.confirmText || '').trim().toUpperCase() !== expected) {
@@ -2066,7 +2351,7 @@ export async function applyProductAddAiSuggestions(options = {}) {
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
   const threshold = normalizeApplyThreshold(options.threshold ?? 0.9);
   const requested = new Set(normalizeOperationIds(options.operationIds));
-  const targets = new Set(normalizeProductTargets(options.targets || plan.targets || ['qq', 'netease']));
+  const targets = new Set(normalizeProductTargets(options.targets || plan.targets || ['qq']));
   const now = new Date().toISOString();
   const batchId = `product-add-ai-approval-${now.replace(/[:.]/g, '-')}`;
   const stats = {
@@ -2177,10 +2462,14 @@ export async function applyProductAddAiSuggestions(options = {}) {
 }
 
 export async function applyProductAddCandidateDecision(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => applyProductAddCandidateDecision(options));
   await ensureDirs();
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  if (!String(options.previewId || '').trim() || String(options.previewId).trim() !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再保存候选决策。');
+  }
   const action = String(options.action || '').trim().toLowerCase();
   if (!['accept_candidate', 'select_alternative', 'skip', 'clear'].includes(action)) {
     throw productHttpError(400, '新增候选决策只支持 accept_candidate、select_alternative、skip 或 clear。');
@@ -2241,10 +2530,14 @@ export async function applyProductAddCandidateDecision(options = {}) {
 }
 
 export async function applyProductAddCandidateDecisionBatch(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => applyProductAddCandidateDecisionBatch(options));
   await ensureDirs();
   const plan = await readJsonIfExists(FILES.syncPreview);
   if (!plan) throw productHttpError(409, '缺少同步预览，请先运行同步检查。');
   assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+  if (!String(options.previewId || '').trim() || String(options.previewId).trim() !== productPreviewId(plan)) {
+    throw productHttpError(409, '同步预览已更新，请刷新列表后再保存批量候选决策。');
+  }
 
   const action = String(options.action || '').trim().toLowerCase();
   if (!['accept_candidate', 'skip', 'clear'].includes(action)) {
@@ -2330,6 +2623,7 @@ export async function applyProductAddCandidateDecisionBatch(options = {}) {
 }
 
 export async function checkProductSyncConvergence(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => checkProductSyncConvergence(options));
   await ensureDirs();
   const policyState = await readSyncPolicyState();
   const policy = policyState?.policy || 'canonical_mirror';
@@ -2339,7 +2633,7 @@ export async function checkProductSyncConvergence(options = {}) {
         ? options.targets
         : options.target
           ? [options.target]
-          : policyState.targets || ['qq', 'netease'],
+          : policyState.targets || ['qq'],
     );
     if (requestedTargets.length > 1) {
       let snapshots = null;
@@ -2388,7 +2682,7 @@ export async function checkProductSyncConvergence(options = {}) {
     };
   }
 
-  const targets = normalizeProductTargets(options.targets || policyState.targets || ['qq', 'netease']);
+  const targets = normalizeProductTargets(options.targets || policyState.targets || ['qq']);
   let snapshots = null;
   if (options.refreshTarget !== false) {
     snapshots = await refreshProductPolicyTargetSnapshots(targets, {}, {
@@ -2410,61 +2704,52 @@ export async function checkProductSyncConvergence(options = {}) {
 }
 
 export async function confirmProductSyncDeletions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => confirmProductSyncDeletions(options));
   await ensureDirs();
   await assertProductExecutionPolicy();
-  const targets = await resolveProductExecutionTargets(options);
+  const targets = normalizeProductTargets(options.targets || options.target || ['qq']);
   const expected = expectedProductDeleteConfirmation(targets);
-  if (String(options.confirmText || '').trim().toUpperCase() !== expected) {
+  if (options.confirmed !== true && ![expected, 'DELETE FROM SELECTED TARGETS'].includes(String(options.confirmText || '').trim().toUpperCase())) {
     throw productHttpError(400, `删除确认不匹配。请输入 ${expected} 后再确认删除。`);
   }
-  const policyState = await readSyncPolicyState();
-  if ((policyState.policy || '') === 'canonical_mirror') {
-    return confirmCanonicalProductSyncDeletions(options, targets);
+  return confirmCanonicalProductSyncDeletions(options, targets);
+}
+
+function deletionTrackKey(operation) {
+  const track = operation.targetTrack;
+  return track?.id ? `qq:id:${track.id}` : '';
+}
+
+function deletionSelection(plan, options) {
+  const conflict = () => { throw productHttpError(409, '预览或选中曲目已变化，请重新确认。'); };
+  const ids = productPolicyOperationIdsForTarget(options.operationIds, 'qq');
+  const keys = productPolicyOperationIdsForTarget(options.targetTrackKeys, 'qq');
+  if (!ids.length && !keys.length) throw productHttpError(400, '请明确选择要删除的曲目。');
+  if ((options.operationIds !== undefined && !ids.length) || (options.targetTrackKeys !== undefined && !keys.length)) conflict();
+  const allowed = selectProductPolicyRemoveOperations(plan.operations, 'qq', [], 'canonical_mirror')
+    .filter((op) => deletionTrackKey(op) && !canonicalRemoveHasPendingReplacement(plan, op));
+  const selected = allowed.filter((op) => (!ids.length || ids.includes(op.id)) && (!keys.length || keys.includes(deletionTrackKey(op))));
+  if (!selected.length || (ids.length && selected.length !== ids.length) || (keys.length && selected.length !== keys.length)) conflict();
+  const trackKeys = selected.map(deletionTrackKey).sort();
+  if (new Set(trackKeys).size !== selected.length) conflict();
+  return { trackKeys, operationIds: selected.map((op) => op.id) };
+}
+
+function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+
+async function deletionBinding(plan, options, targets) {
+  if (targets.length !== 1 || targets[0] !== 'qq' || plan.policy !== 'canonical_mirror' || options.previewId !== productPreviewId(plan)) {
+    throw productHttpError(409, '删除目标或预览已变化，请重新确认。');
   }
-
-  let tombstones = await readSyncTombstoneState();
-  const now = new Date().toISOString();
-  const targetResults = {};
-  const confirmedOperationIds = [];
-  let confirmed = 0;
-
-  for (const target of targets) {
-    const plan = await generateProductMirrorPlanForTarget(target, options);
-    const operationIds = productOperationIdsForTarget(options.operationIds, target);
-    if (hasProductOperationFilter(options.operationIds) && !operationIds.length) {
-      targetResults[target] = { confirmed: 0, operationIds: [], skipped: true };
-      continue;
-    }
-    const operations = selectMirrorRemoveOperations(plan, operationIds);
-    targetResults[target] = {
-      confirmed: operations.length,
-      operationIds: operations.map((operation) => operation.id),
-    };
-    confirmed += operations.length;
-    confirmedOperationIds.push(...operations.map((operation) => operation.id));
-    for (const operation of operations) {
-      tombstones = upsertTombstoneDecision(tombstones, {
-        key: productDeletionKey(target, operation.id),
-        action: 'confirm_global_delete',
-        platform: target,
-        track: operation.targetTrack,
-        note: `Confirmed from product deletion flow for ${operation.id}`,
-        decidedAt: now,
-        updatedAt: now,
-      });
-      tombstones.items[productDeletionKey(target, operation.id)].operationId = operation.id;
-    }
-  }
-
-  if (!confirmed) throw productHttpError(409, '没有可确认的删除操作。');
-  assertValidState(validateSyncTombstoneState(tombstones), 'sync-tombstones');
-  await writeJson(FILES.syncTombstones, tombstones);
+  const { uin } = parseCookie(await readTextIfExists(FILES.qqCookie));
+  const { qq, apple } = await readProductSnapshots();
+  const playlistId = String(qq?.playlistId || '');
+  const requested = productTargetOptionValue(options.playlistId, 'qq');
+  if (!uin || !playlistId || (requested && String(requested) !== playlistId)) throw productHttpError(409, '请核对 QQ 账号和目标歌单。');
   return {
-    target: targets.length === 1 ? targets[0] : 'multi',
-    targets: targetResults,
-    confirmed,
-    operationIds: confirmedOperationIds,
-    tombstones: summarizeProductTombstones(tombstones),
+    previewId: options.previewId, target: 'qq', playlistId, uinHash: digest(uin),
+    previewHash: digest(plan.operations), snapshotHash: digest([apple, qq].map((snapshot) => snapshot?.tracks.map(({ id, mid }) => [id, mid]))),
+    ...deletionSelection(plan, options),
   };
 }
 
@@ -2476,6 +2761,8 @@ async function confirmCanonicalProductSyncDeletions(options, targets) {
   const now = new Date().toISOString();
   const targetResults = {};
   const confirmedOperationIds = [];
+  const binding = await deletionBinding(plan, options, targets);
+  options = { ...options, operationIds: binding.operationIds };
   let confirmed = 0;
   let skippedPendingAdd = 0;
 
@@ -2521,7 +2808,10 @@ async function confirmCanonicalProductSyncDeletions(options, targets) {
   }
   assertValidState(validateSyncTombstoneState(tombstones), 'sync-tombstones');
   await writeJson(FILES.syncTombstones, tombstones);
+  const confirmationId = randomUUID();
+  await writeJson(FILES.deletionGrant, { ...binding, confirmationId, createdAt: now, consumed: false });
   return {
+    confirmationId, previewId: binding.previewId, trackKeys: binding.trackKeys,
     target: targets.length === 1 ? targets[0] : 'multi',
     targets: targetResults,
     confirmed,
@@ -2532,12 +2822,14 @@ async function confirmCanonicalProductSyncDeletions(options, targets) {
 }
 
 export async function executeProductSyncAdditions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => executeProductSyncAdditions(options));
   await ensureDirs();
   const policyState = await readSyncPolicyState();
   return executeProductPolicySyncAdditions(options, policyState);
 }
 
 export async function executeProductSyncDeletions(options = {}) {
+  if (!transaction.getStore()?.active) return productWrite(() => executeProductSyncDeletions(options));
   await ensureDirs();
   const policyState = await readSyncPolicyState();
   return executeProductPolicySyncDeletions(options, policyState);
@@ -2625,11 +2917,29 @@ async function executeProductPolicySyncDeletions(options = {}, policyState = {})
   const targets = resolveProductPolicyExecutionTargets(options, policyState, plan);
   await assertProductLiveValidationReady(targets, options);
   const realWrite = options.dryRun === false;
+  let grant;
+  if (realWrite || options.confirmationId || options.previewId || options.targetTrackKeys) {
+    grant = await readJsonIfExists(FILES.deletionGrant);
+    const missingRealId = realWrite && !String(options.confirmationId || '').trim();
+    const mismatchId = options.confirmationId !== undefined && grant?.confirmationId !== options.confirmationId;
+    if (!grant || grant.consumed !== false || missingRealId || mismatchId) {
+      throw productHttpError(409, '删除授权不存在、编号不匹配或已使用，请重新确认。');
+    }
+    const binding = await deletionBinding(plan, options, targets);
+    if (Object.keys(binding).some((key) => JSON.stringify(binding[key]) !== JSON.stringify(grant[key]))) {
+      throw productHttpError(409, '删除授权与当前预览、账号或曲目不匹配。');
+    }
+    options = { ...options, playlistId: grant.playlistId, operationIds: binding.operationIds };
+  }
   if (realWrite) {
-    await loadProductBackupSnapshots(targets, { ...options, refresh: true });
+    const fresh = await loadProductBackupSnapshots(targets, { ...options, refresh: true });
+    if (fresh.qq?.skipped || String(fresh.qq?.playlistId) !== grant.playlistId) throw productHttpError(409, '目标歌单已变化。');
     const refreshed = await refreshProductPreviewFromPolicy({ policyState });
-    plan = refreshed?.plan || refreshed || plan;
+    plan = refreshed.plan;
     assertValidState(validateSyncPreviewState(plan), 'sync-preview');
+    const binding = await deletionBinding(plan, { ...options, previewId: productPreviewId(plan) }, targets);
+    if (binding.snapshotHash !== grant.snapshotHash || binding.uinHash !== grant.uinHash
+      || JSON.stringify(binding.trackKeys) !== JSON.stringify(grant.trackKeys)) throw productHttpError(409, '刷新后曲目已变化。');
   }
   const snapshots = await readProductSnapshots();
   const tombstones = await readSyncTombstoneState();
@@ -2677,6 +2987,8 @@ async function executeProductPolicySyncDeletions(options = {}, policyState = {})
       policy,
       reason: 'pre_delete',
     });
+    // Burn before dispatch: a timeout after a successful provider mutation must not permit replay.
+    await writeJson(FILES.deletionGrant, { ...grant, consumed: true });
   }
 
   const results = [];
@@ -3278,17 +3590,15 @@ async function executeAgentTool(toolName, args = {}, options = {}) {
 }
 
 async function readMusicIntelligenceContext() {
-  const [apple, qq, netease, unified] = await Promise.all([
+  const [apple, qq, unified] = await Promise.all([
     readJsonIfExists(FILES.appleJson),
     readJsonIfExists(FILES.qqJson),
-    readJsonIfExists(FILES.neteaseJson),
     readJsonIfExists(FILES.unifiedJson),
   ]);
   return {
     snapshots: {
       apple: prepareSnapshot(apple),
       qq: prepareSnapshot(qq),
-      netease: prepareSnapshot(netease),
     },
     unified: unified || null,
   };
@@ -3483,6 +3793,7 @@ function summarizeSnapshotsForResult(snapshots) {
 }
 
 export async function resolveMirrorAdds(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => resolveMirrorAdds(options));
   await ensureDirs();
   const plan = await readJsonIfExists(FILES.mirrorPlan);
   if (!plan) throw new Error('缺少 Apple 可信源镜像计划，请先生成 mirror plan。');
@@ -3513,11 +3824,13 @@ export async function resolveMirrorAdds(options = {}) {
 }
 
 export async function runMirrorSyncPlan(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => runMirrorSyncPlan(options));
   await ensureDirs();
   const plan = options.plan || await readJsonIfExists(FILES.mirrorPlan);
   if (!plan) throw new Error('缺少 Apple 可信源镜像计划，请先生成 mirror plan。');
   const target = normalizeMirrorTarget(plan.target?.platform || options.target || 'qq');
   const dryRun = options.dryRun !== false;
+  if (target === 'qq') await assertProductLiveValidationReady([target], options);
   const cookie = target === 'qq'
     ? await readTextIfExists(FILES.qqCookie)
     : await readTextIfExists(FILES.neteaseCookie);
@@ -3621,6 +3934,7 @@ function mirrorPlanExecutesRemovals(plan, actions) {
 }
 
 export async function saveMirrorDecision(input = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveMirrorDecision(input));
   await ensureDirs();
   const key = String(input.key || '').trim();
   if (!key) throw new Error('缺少镜像复核条目 ID');
@@ -3643,6 +3957,7 @@ export async function saveMirrorDecision(input = {}) {
 }
 
 export async function saveMirrorDecisionBatch(input = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveMirrorDecisionBatch(input));
   await ensureDirs();
   const action = normalizeMirrorDecisionInputAction(input.action);
   const items = normalizeMirrorDecisionBatchItems(input.items);
@@ -3702,7 +4017,7 @@ export async function generateMirrorAiSuggestions(options = {}) {
 
   const aiProvider = await resolveWorkflowAiProvider(options);
   const result = await requestDeepSeekMirrorReview({
-    apiKey: aiProvider.apiKey,
+    ...aiProvider,
     model: aiProvider.model,
     operations,
     thinking: options.thinking !== false,
@@ -3745,6 +4060,7 @@ export async function generateMirrorAiSuggestions(options = {}) {
 }
 
 export async function applyMirrorAiSuggestions(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => applyMirrorAiSuggestions(options));
   await ensureDirs();
   const currentPlan = await readJsonIfExists(FILES.mirrorPlan);
   if (!currentPlan) throw new Error('Missing Apple source-of-truth mirror plan. Generate a mirror plan first.');
@@ -3869,6 +4185,7 @@ export async function runNeteaseWrite(options = {}) {
 }
 
 export async function runPlatformWrite(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => runPlatformWrite(options));
   await ensureDirs();
   const target = String(options.target || 'netease').trim();
   if (!['netease', 'qq', 'apple'].includes(target)) {
@@ -3885,6 +4202,7 @@ export async function runPlatformWrite(options = {}) {
     : await readTextIfExists(FILES.neteaseCookie);
   const previousPlan = await readJsonIfExists(FILES.writePlan);
   const targetSnapshot = prepareSnapshot(await readJsonIfExists(targetSnapshotFile(target)));
+  if (target === 'qq') await assertProductLiveValidationReady([target], options);
   const executeWrite = target === 'apple'
     ? executeAppleWrite
     : target === 'qq'
@@ -4003,6 +4321,7 @@ async function notifyWriteRefreshProgress(callback, phase) {
 }
 
 export async function saveSyncDecision(input = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => saveSyncDecision(input));
   await ensureDirs();
   const key = String(input.key || '').trim();
   if (!key) throw new Error('缺少写入候选 ID');
@@ -4056,7 +4375,7 @@ export async function generateSyncAiSuggestions(options = {}) {
 
   const aiProvider = await resolveWorkflowAiProvider(options);
   const result = await requestDeepSeekSyncReview({
-    apiKey: aiProvider.apiKey,
+    ...aiProvider,
     model: aiProvider.model,
     items,
     thinking: options.thinking !== false,
@@ -4098,6 +4417,7 @@ export async function generateSyncAiSuggestions(options = {}) {
 }
 
 export async function applySyncAiSuggestions(options = {}) {
+  if (!transaction.getStore()?.active) return withProductWrite(() => applySyncAiSuggestions(options));
   await ensureDirs();
   const suggestions = await readSyncAiSuggestionState();
   const decisions = await readSyncDecisionState();
@@ -4158,12 +4478,12 @@ export async function applySyncAiSuggestions(options = {}) {
   };
 }
 
-export async function getState() {
+export async function getState(options = {}) {
   await ensureDirs();
   const [apple, qq, netease, report, unified, decisions, suggestions, writePlan, mirrorPlan, mirrorRuns, mirrorDecisions, mirrorAiSuggestions, writeRuns, syncRuns, syncDecisions, syncAiSuggestions, syncErrors, appleCatalogCache, appleCookie, qqCookie, neteaseCookie] = await Promise.all([
     readJsonIfExists(FILES.appleJson),
     readJsonIfExists(FILES.qqJson),
-    readJsonIfExists(FILES.neteaseJson),
+    options.product ? null : readJsonIfExists(FILES.neteaseJson),
     readJsonIfExists(FILES.reportJson),
     readJsonIfExists(FILES.unifiedJson),
     readDecisionState(),
@@ -4181,7 +4501,7 @@ export async function getState() {
     getAppleCatalogCacheStats(),
     readTextIfExists(FILES.appleCookie),
     readTextIfExists(FILES.qqCookie),
-    readTextIfExists(FILES.neteaseCookie),
+    options.product ? null : readTextIfExists(FILES.neteaseCookie),
   ]);
 
   return {
@@ -4339,9 +4659,28 @@ async function readAiProviderState() {
 
 async function resolveWorkflowAiProvider(options = {}) {
   const state = await readAiProviderState();
-  return resolveAiProviderConfig({
+  const explicitKey = String(options.apiKey || '').trim();
+  const savedKey = (await readTextIfExists(FILES.aiKey))?.trim() || '';
+  const savedBase = resolveAiProviderConfig(state).baseUrl;
+  const envBase = resolveAiProviderConfig({}).baseUrl;
+  const mergedInput = {
     ...state,
-    ...options,
+    ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined && value !== '')),
+  };
+  const requestedBase = resolveAiProviderConfig(mergedInput).baseUrl;
+  if (!explicitKey && requestedBase !== savedBase) {
+    throw productHttpError(400, '更改 AI 服务地址后请先保存配置，或显式提供新的 API Key。');
+  }
+  if (!explicitKey && !savedKey && requestedBase !== envBase) {
+    return {
+      ...resolveAiProviderConfig({ ...mergedInput, apiKey: '' }),
+      apiKey: '',
+      hasApiKey: false,
+    };
+  }
+  return resolveAiProviderConfig({
+    ...mergedInput,
+    apiKey: explicitKey || savedKey || undefined,
   });
 }
 
@@ -4823,13 +5162,16 @@ function productSyncModeState(syncPolicy) {
 }
 
 function summarizeProductPreview(plan) {
-  if (!plan) return { exists: false };
+  const counts = productPreviewCounts(plan);
+  const labels = { will_add: '待新增', will_keep: '已同步', needs_confirmation: '待确认', not_found: '未找到/灰歌', may_delete: '取消红心' };
+  const buckets = Object.entries(labels).map(([id, label]) => ({ id, label, count: counts[id] }));
+  if (!plan) return { exists: false, previewId: '', generatedAt: '', counts, buckets };
   return {
     exists: true,
     previewId: productPreviewId(plan),
     generatedAt: plan.generatedAt || '',
     mode: plan.policy || '',
-    counts: productPreviewCounts(plan),
+    counts, buckets,
     blocked: productPreviewBlocked(plan),
     convergence: summarizeProductPreviewConvergence(plan.convergence),
   };
@@ -4999,7 +5341,7 @@ function summarizeProductSyncRun(run) {
 
 async function readAutoSyncState() {
   const data = await readJsonIfExists(FILES.autoSync);
-  const state = data || defaultAutoSyncState();
+  const state = { ...defaultAutoSyncState(), ...data, targets: ['qq'] };
   assertValidState(validateAutoSyncState(state), 'auto-sync');
   return state;
 }
@@ -5015,8 +5357,8 @@ async function evaluateProductAutoSyncReadiness(state, options = {}) {
   const [baseline, policyState, liveValidation, snapshots] = await Promise.all([
     readJsonIfExists(FILES.syncBaseline),
     readSyncPolicyState(),
-    getProductLiveValidationState(),
-    readProductSnapshots(),
+    runtimeValidation(),
+    options.snapshots || readProductSnapshots(),
   ]);
   const reasons = [...(options.extraReasons || [])];
   const baselineRequired = autoSyncRequiresBaseline(state, policyState.policy);
@@ -5061,7 +5403,7 @@ async function evaluateProductAutoSyncReadiness(state, options = {}) {
       reasons.push({
         code: `${target}_write_validation_missing`,
         platform: target,
-        message: `${targetLabel(target)} 真实新增/删除验证尚未通过或已过期。`,
+        message: `${targetLabel(target)} 登录缺失或已过期，请重新连接。`,
       });
     }
   }
@@ -5091,13 +5433,64 @@ async function evaluateProductAutoSyncReadiness(state, options = {}) {
   };
 }
 
-async function refreshAppleSnapshotForAutoSync() {
+async function appleHealth(status, error = '') {
+  const health = { status, checkedAt: new Date().toISOString(), error };
+  await writeJson(FILES.appleHealth, health);
+  return health;
+}
+
+export async function updateAppleToken(value, options = {}) {
+  return withProductWrite(async () => {
+    if (value === null) {
+      await fs.rm(FILES.appleToken, { force: true });
+      return { tokenSaved: false, ...await appleHealth('missing') };
+    }
+    const token = String(value || '').trim();
+    if (!token || /\s/.test(token)) throw productHttpError(400, '请提供有效的 Apple Music 用户令牌。');
+    if (!(process.env.NODE_ENV === 'test' && options.skipVerify === true)) {
+      try { await verifyAppleUserToken(token); } catch { throw productHttpError(400, 'Apple Music 用户令牌验证失败。'); }
+    }
+    await writeText(FILES.appleToken, token);
+    return { tokenSaved: true, ...await appleHealth('ready') };
+  });
+}
+
+export async function refreshAppleSnapshotForAutoSync() {
+  return withProductWrite(async () => {
+    const token = (await readTextIfExists(FILES.appleToken))?.trim();
+    try {
+      const snapshot = await captureTrustedAppleSnapshot(token);
+      await appleHealth('ready');
+      return snapshot;
+    } catch (error) {
+      const expired = error.expired || /未登录|重新登录|未授权/.test(error.message);
+      const message = expired ? 'Apple Music 登录失效，请重新连接。' : error.assessment || 'Apple Music 刷新失败，请检查网络和歌单。';
+      await appleHealth(expired ? 'expired' : token ? 'error' : 'missing', message);
+      throw productHttpError(expired ? 409 : 502, message);
+    }
+  });
+}
+
+async function captureTrustedAppleSnapshot(token) {
   const current = await readJsonIfExists(FILES.appleJson);
   const sourceUrl = /^https:\/\/music\.apple\.com\//iu.test(String(current?.source || ''))
     ? String(current.source)
     : '';
   const reference = await readAppleAutoSyncReference(current);
-
+  function assess(capture) {
+    const assessment = assessAppleAutoSyncCapture(capture, reference);
+    if (!assessment.ok) throw Object.assign(new Error(assessment.message), { assessment: assessment.message });
+    return capture;
+  }
+  if (token) {
+    const snapshot = assess(await fetchAppleLikedViaHttp(token, { source: sourceUrl, current }));
+    await writeJson(FILES.appleJson, snapshot);
+    return snapshot;
+  }
+  const captureBrowser = async (options) => {
+    const capture = await captureAppleMusicPage(options);
+    return assess({ ...capture, tracks: buildAppleSnapshotFromTracks(capture.tracks, capture.source).tracks });
+  };
   let capture = null;
   let lastError = null;
   const captureOptions = {
@@ -5106,12 +5499,7 @@ async function refreshAppleSnapshotForAutoSync() {
     apiRequestTimeoutMs: 15000,
   };
   try {
-    capture = await captureAppleMusicPage(captureOptions);
-    const assessment = assessAppleAutoSyncCapture(capture, reference);
-    if (!assessment.ok) {
-      lastError = new Error(assessment.message);
-      capture = null;
-    }
+    capture = await captureBrowser(captureOptions);
   } catch (error) {
     lastError = error;
   }
@@ -5121,16 +5509,11 @@ async function refreshAppleSnapshotForAutoSync() {
       throw new Error('当前 Apple 快照不是浏览器来源。请在连接管理中从浏览器重新读取一次“喜欢的歌曲”。');
     }
     await openAppleMusicBrowser(sourceUrl, { headless: true });
-    for (let attempt = 0; attempt < 1; attempt += 1) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       await sleep(1200 + attempt * 500);
       try {
-        const candidate = await captureAppleMusicPage(captureOptions);
-        const assessment = assessAppleAutoSyncCapture(candidate, reference);
-        if (assessment.ok) {
-          capture = candidate;
-          break;
-        }
-        lastError = new Error(assessment.message);
+        capture = await captureBrowser(captureOptions);
+        break;
       } catch (error) {
         lastError = error;
       }
@@ -5184,16 +5567,28 @@ async function finishProductAutoSyncRun(state, run) {
   assertValidState(validateAutoSyncRunLogState(log), 'auto-sync-runs');
   await writeJson(FILES.autoSyncRuns, log);
 
-  const nextState = normalizeAutoSyncState({
-    ...state,
-    nextRunAt: nextAutoSyncRunAt(state, completedAt),
+  // Never copy a run-start settings snapshot over edits made while provider I/O was pending.
+  const latest = await readJsonIfExists(FILES.autoSync) || state;
+  const consecutiveFailures = run.trigger !== 'manual' && ['failed', 'partial'].includes(entry.status)
+    ? (latest.consecutiveFailures || 0) + 1 : 0;
+  const nextState = {
+    ...latest,
+    consecutiveFailures,
+    backoffUntil: consecutiveFailures ? new Date(Date.parse(completedAt) + Math.min(720, 15 * 2 ** (consecutiveFailures - 1)) * 60000).toISOString() : '',
+    nextRunAt: nextAutoSyncRunAt(latest, completedAt),
     lastRunAt: completedAt,
     lastStatus: entry.status,
     lastMessage: entry.message,
     lastRunId: entry.id,
-  }, state, { now: completedAt });
+  };
   assertValidState(validateAutoSyncState(nextState), 'auto-sync');
   await writeJson(FILES.autoSync, nextState);
+  try {
+    await notifyAutoSync(entry, {
+      apple: (await readJsonIfExists(FILES.appleHealth))?.status,
+      qq: (await runtimeValidation()).targets.qq.status,
+    });
+  } catch { /* Notifications cannot roll back verified writes or create duplicate runs. */ }
   const result = await getProductAutoSyncState({ running: false });
   return {
     ...result,
@@ -5203,19 +5598,27 @@ async function finishProductAutoSyncRun(state, run) {
 
 function summarizeAutoSyncAdditions(execution, fallbackRequested = 0) {
   const requested = Number(execution?.add?.requested ?? execution?.addResult?.requested ?? fallbackRequested) || 0;
-  const succeeded = Number(execution?.addResult?.added ?? execution?.addResult?.accepted ?? 0) || 0;
-  const failed = Number(execution?.addResult?.failed ?? 0) || 0;
-  const blocked = Number(execution?.add?.blocked ?? 0)
-    + Number(execution?.blocked?.unresolvedAdds ?? 0)
-    + Number(execution?.addResult?.skipped ?? 0);
+  const mutation = execution?.addResult || {};
+  const succeeded = mutation.verified === false || execution?.status === 'failed' ? 0 : Number(mutation.added || 0);
+  const blocked = Math.max(Number(execution?.add?.blocked || 0), Number(execution?.blocked?.unresolvedAdds || 0));
+  const unresolved = ['missing', 'stillPresent', 'unsupported'].reduce((count, key) =>
+    count + Number(mutation[key] ?? mutation[`${key}Ids`]?.length ?? 0), 0);
+  const failed = Math.max(unresolved, requested - succeeded - blocked - Number(mutation.alreadyPresent || 0),
+    ['failed', 'partial'].includes(execution?.status) ? 1 : 0);
   return { requested, succeeded, failed, blocked };
 }
 
 function autoSyncRunMessage(run) {
   const parts = [];
   if (run.dryRun) parts.push('本次仅检查，未写入平台。');
-  else if (run.additions.succeeded > 0) parts.push(`已自动新增 ${run.additions.succeeded} 首。`);
-  else parts.push('没有需要自动新增的歌曲。');
+  else if (run.additions.succeeded > 0) {
+    const labels = { dolby: '杜比', hires: 'Hi-Res', master: '母带', spatial: '全景声', flac: '无损', hq: 'HQ', standard: '标准', unknown: '规格未知' };
+    const quality = Object.entries(labels).filter(([key]) => run.additions.quality?.[key])
+      .map(([key, label]) => `${run.additions.quality[key]} 首${label}`).join(' / ');
+    parts.push(`新增 ${run.additions.succeeded} 首到 QQ 音乐${quality ? `（${quality}）` : ''}。`);
+  }
+  else if (run.additions.failed === 0) parts.push('没有需要自动新增的歌曲。');
+  if (run.additions.failed) parts.push(`${run.additions.failed} 首新增未通过验证。`);
   if (run.preview.needsConfirmation > 0) parts.push(`${run.preview.needsConfirmation} 首需要复核。`);
   if (run.deletionSignals > 0) parts.push(`${run.deletionSignals} 条删除信号等待确认，未自动删除。`);
   if (run.additions.blocked > 0) parts.push(`${run.additions.blocked} 首新增因匹配不确定而暂停。`);
@@ -5240,16 +5643,16 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function productNextAction(plan, syncPolicy) {
-  if (!plan) return syncPolicy?.policy ? 'run_sync_check' : 'choose_sync_mode';
+function productNextAction(plan) {
   const counts = productPreviewCounts(plan);
-  if (counts.needs_confirmation > 0) return 'review_confirmation';
-  if (counts.may_delete > 0) return 'confirm_deletions';
-  if (counts.will_add > 0) return 'execute_additions';
-  return 'up_to_date';
+  if (counts.needs_confirmation) return { code: 'review_confirmation', label: `处理 ${counts.needs_confirmation} 首待确认歌曲`, route: 'review', bucket: 'needs_confirmation' };
+  if (counts.may_delete) return { code: 'confirm_deletions', label: '查看取消红心', route: 'review', bucket: 'may_delete' };
+  if (counts.will_add) return { code: 'execute_additions', label: '同步新增', route: 'review', bucket: 'will_add' };
+  return { code: plan ? 'up_to_date' : 'run_sync_check', label: plan ? '已同步' : '检查同步', route: 'sync', bucket: '' };
 }
 
 function productPreviewId(plan) {
+  if (plan?.previewId) return plan.previewId;
   const stamp = String(plan?.generatedAt || '').replace(/[-:.TZ]/g, '').slice(0, 14) || 'latest';
   return `preview-${stamp}`;
 }
@@ -5328,6 +5731,9 @@ function productPreviewItem(operation, options = {}) {
     artist: track.artist || (Array.isArray(track.artists) ? track.artists.join(', ') : ''),
     album: track.album || '',
     artworkUrl: trackArtworkUrl(track),
+    targetTrackKey: operation.targetTrack ? deletionTrackKey(operation) : '',
+    audioQuality: (resolvedTrack || candidateTrack || operation.targetTrack)?.audioQuality ?? null,
+    songType: (resolvedTrack || candidateTrack || operation.targetTrack)?.songType ?? null,
     sourceTrack: operation.sourceTrack ? productTrackSummary(operation.sourceTrack) : null,
     targetTrack: operation.targetTrack ? productTrackSummary(operation.targetTrack) : null,
     sourcePlatforms: [...new Set([operation.sourcePlatform, ...(operation.platforms || [])].filter(Boolean))],
@@ -5456,6 +5862,9 @@ function productTrackSummary(track = {}) {
     durationMs: track.durationMs || null,
     isrc: track.isrc || null,
     songType: track.songType ?? null,
+    audioQuality: track.audioQuality ?? null,
+    playable: track.audioQuality?.playable ?? null,
+    qualityTier: track.audioQuality?.tier || 'unknown', qualityLabel: track.audioQuality?.label || '',
     artworkUrl: trackArtworkUrl(track),
   };
 }
@@ -6070,7 +6479,7 @@ function productTombstoneDecisionForOperation(operation, tombstones) {
 
 function productBucketForOperation(operation) {
   if (operation.action === 'add' && operation.addDecision?.action === 'skip') return 'not_found';
-  if (operation.status === 'not_found') return 'not_found';
+  if (operation.status === 'not_found' || operation.resolution?.reason === 'target_unplayable') return 'not_found';
   if (operation.action === 'remove' && operation.blockedReason === 'candidate_target_conflict') return 'may_delete';
   if (operation.action === 'review' || operation.status !== 'ready') return 'needs_confirmation';
   if (operation.action === 'remove' || operation.reason === 'tombstone_candidate') return 'may_delete';
@@ -6122,25 +6531,10 @@ function normalizeProductTargets(value) {
   return unique;
 }
 
-function normalizeProductParticipants(value) {
-  const values = (Array.isArray(value) ? value : String(value || '').split(','))
-    .map((item) => String(item || '').trim().toLowerCase())
-    .filter(Boolean);
-  const unique = [...new Set(values)];
-  if (!unique.length) throw new Error('至少需要选择一个平台。');
-  for (const platform of unique) {
-    if (!['apple', 'qq', 'netease'].includes(platform)) {
-      throw new Error(`不支持的平台：${platform}`);
-    }
-  }
-  return ['apple', 'qq', 'netease'].filter((platform) => unique.includes(platform));
-}
-
 async function readProductSnapshots() {
   return {
     apple: prepareSnapshot(await readJsonIfExists(FILES.appleJson)),
     qq: prepareSnapshot(await readJsonIfExists(FILES.qqJson)),
-    netease: prepareSnapshot(await readJsonIfExists(FILES.neteaseJson)),
   };
 }
 
@@ -6175,17 +6569,12 @@ async function persistProductSyncRestoreRun(run, dependencies = {}) {
 }
 
 async function mutateProductSyncBackupState(mutation, dependencies = {}) {
-  const task = async () => {
-    const state = await (dependencies.readBackupState || readSyncBackupState)();
-    const next = mutation(state);
-    assertValidState(validateSyncBackupState(next), 'sync-backups');
-    if (dependencies.writeBackupState) await dependencies.writeBackupState(next);
-    else await writeJson(FILES.syncBackups, next);
-    return next;
-  };
-  const pending = syncBackupMutationQueue.then(task, task);
-  syncBackupMutationQueue = pending.catch(() => undefined);
-  return pending;
+  const state = await (dependencies.readBackupState || readSyncBackupState)();
+  const next = mutation(state);
+  assertValidState(validateSyncBackupState(next), 'sync-backups');
+  if (dependencies.writeBackupState) await dependencies.writeBackupState(next);
+  else await writeJson(FILES.syncBackups, next);
+  return next;
 }
 
 function summarizeVerifiedSyncBackup(backup) {
@@ -6265,8 +6654,8 @@ async function refreshProductPreviewFromPolicy(options = {}) {
   return generateProductSyncPreview({
     mode: policy.policy,
     source: policy.source?.platform || 'apple',
-    targets: policy.targets || ['qq', 'netease'],
-    platforms: policy.participants || ['apple', 'qq', 'netease'],
+    targets: policy.targets || ['qq'],
+    platforms: policy.participants || ['apple', 'qq'],
     deletionPolicy: policy.deletionPolicy || 'ask',
   });
 }
@@ -6312,25 +6701,9 @@ async function assertProductExecutionPolicy() {
 }
 
 async function assertProductLiveValidationReady(targets, options = {}) {
-  if (options.dryRun !== false || options.force === true) return null;
-  const writableTargets = normalizeProductTargets(targets).filter((target) => target !== 'apple');
-  if (!writableTargets.length) return null;
-  const evidence = await getProductLiveValidationState({ targets: writableTargets });
-  const blocked = writableTargets
-    .map((target) => evidence.targets?.[target])
-    .filter((entry) => !entry?.ok);
-  if (!blocked.length) return evidence;
-
-  const detail = blocked.map((entry) => {
-    const label = targetLabel(entry?.target || '');
-    const status = entry?.status || 'missing';
-    const reportFile = entry?.reportFile ? `，报告：${entry.reportFile}` : '';
-    return `${label} ${status}${reportFile}`;
-  }).join('；');
-  throw productHttpError(
-    409,
-    `真实写入前需要先完成目标平台 live validation：${detail}。请运行 npm run validate:live 刷新一次性验证证据，或在确认风险后使用 force=true。`,
-  );
+  if (options.dryRun !== false) return;
+  if (targets.some((target) => target !== 'qq')) throw productHttpError(409, '产品同步仅支持 QQ 音乐。');
+  if (!(await runtimeValidation()).targets.qq.ok) throw productHttpError(409, '请重新连接 QQ 音乐。');
 }
 
 async function productCredentialUpdatedAtByTarget(targets = []) {
@@ -6349,32 +6722,9 @@ async function writeTextIfChanged(filePath, value) {
   return true;
 }
 
-async function resolveProductExecutionTargets(options = {}) {
-  if (hasProductTargetInput(options.targets)) return normalizeProductTargets(options.targets);
-  if (hasProductTargetInput(options.target)) return normalizeProductTargets(options.target);
-
-  const policy = await readJsonIfExists(FILES.syncPolicy);
-  if (hasProductTargetInput(policy?.targets)) return normalizeProductTargets(policy.targets);
-
-  const plan = await readJsonIfExists(FILES.mirrorPlan);
-  if (hasProductTargetInput(plan?.target?.platform)) return normalizeProductTargets(plan.target.platform);
-
-  return ['qq'];
-}
-
 function hasProductTargetInput(value) {
   if (Array.isArray(value)) return value.some((item) => String(item || '').trim());
   return Boolean(String(value || '').trim());
-}
-
-async function generateProductMirrorPlanForTarget(target, options = {}) {
-  const currentPlan = await readJsonIfExists(FILES.mirrorPlan);
-  const syncPreview = await readJsonIfExists(FILES.syncPreview);
-  return generateMirrorSyncPlan({
-    target,
-    threshold: options.threshold ?? options.minScore ?? syncPreview?.thresholds?.match ?? currentPlan?.thresholds?.match,
-    reviewThreshold: options.reviewThreshold ?? syncPreview?.thresholds?.review ?? currentPlan?.thresholds?.review,
-  });
 }
 
 function resolveProductPolicyExecutionTargets(options = {}, policyState = {}, plan = {}) {
@@ -6395,6 +6745,8 @@ function resolveProductPolicyExecutionTargets(options = {}, policyState = {}, pl
 }
 
 async function resolveProductPolicyAdditions(plan, options = {}) {
+  const reviewDecisions = options.reviewDecisions || await readMirrorDecisionState();
+  const preferHighQuality = options.preferHighQuality ?? (await readAutoSyncState()).preferHighQuality;
   const targets = normalizeProductTargets(options.targets || resolveProductPolicyExecutionTargets(options, {}, plan));
   let operations = (plan.operations || []).map((operation) => ({ ...operation }));
   const resolution = {
@@ -6450,17 +6802,18 @@ async function resolveProductPolicyAdditions(plan, options = {}) {
       queryConcurrency: options.queryConcurrency,
       searchTimeoutMs: options.searchTimeoutMs,
       minimumScoreMargin: options.minimumScoreMargin,
+      preferHighQuality,
       onProgress: options.onProgress,
       refresh: options.refresh === true,
       excludedCandidateKeysByOperationId: Object.fromEntries(selectedOperations.map((operation) => [
         operation.id,
         productRejectedAddCandidateKeys({ operations, reviewDecisions }, operation),
       ])),
-      searchTracks: (query, searchOptions) => (
+      searchTracks: options.searchTracks || ((query, searchOptions) => (
         target === 'qq'
           ? searchQQTracks(cookie, query, searchOptions)
           : searchNeteaseTracks(cookie, query, searchOptions)
-      ),
+      )),
     });
     const resolvedById = new Map((resolved.operations || []).map((operation) => [operation.id, operation]));
     operations = operations.map((operation) => {
@@ -6941,23 +7294,6 @@ function hasProductOperationFilter(operationIds) {
   return normalizeOperationIds(operationIds).length > 0;
 }
 
-function productOperationIdsForTarget(operationIds, target) {
-  if (!hasProductOperationFilter(operationIds)) return [];
-  const input = operationIds && typeof operationIds === 'object' && !Array.isArray(operationIds)
-    ? operationIds[target]
-    : operationIds;
-  const prefix = `sync-${target}-`;
-  const ids = [];
-  for (const id of normalizeOperationIds(input)) {
-    if (id.startsWith(prefix)) {
-      ids.push(id.slice(prefix.length));
-    } else if (!id.startsWith('sync-')) {
-      ids.push(id);
-    }
-  }
-  return [...new Set(ids)];
-}
-
 function productPolicyOperationIdsForTarget(operationIds, target) {
   if (!hasProductOperationFilter(operationIds)) return [];
   const input = operationIds && typeof operationIds === 'object' && !Array.isArray(operationIds)
@@ -6974,25 +7310,6 @@ function normalizeOperationIds(value) {
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean);
-}
-
-function selectMirrorRemoveOperations(plan, operationIds = []) {
-  const ids = Array.isArray(operationIds)
-    ? operationIds.map((id) => String(id || '').trim()).filter(Boolean)
-    : [];
-  const wanted = new Set(ids);
-  return (plan.operations || [])
-    .filter((operation) => operation.action === 'remove')
-    .filter((operation) => !wanted.size || wanted.has(operation.id));
-}
-
-function productDeletionKey(target, operationId) {
-  return `mirror-delete|${target}|${operationId}`;
-}
-
-function isProductDeletionConfirmed(tombstones, target, operationId) {
-  const item = tombstones?.items?.[productDeletionKey(target, operationId)];
-  return item?.action === 'confirm_global_delete';
 }
 
 function isProductPolicyDeletionConfirmed(tombstones, operation = {}, policy = '') {
@@ -7227,9 +7544,9 @@ async function readSyncPolicyState() {
     version: 1,
     updatedAt: '',
     policy: 'canonical_mirror',
-    participants: ['apple', 'qq', 'netease'],
+    participants: ['apple', 'qq'],
     source: { platform: 'apple' },
-    targets: ['qq', 'netease'],
+    targets: ['qq'],
     deletionPolicy: 'ask',
   };
 }

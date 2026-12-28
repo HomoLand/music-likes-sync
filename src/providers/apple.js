@@ -14,7 +14,11 @@ import {
   trackArtworkUrl,
   trackPreviewUrl,
 } from '../track-media.js';
-import { runAppleMusicKitTask } from '../apple-edge.js';
+import { runAppleMusicKitTask, selectAppleFavoritePlaylist } from '../apple-edge.js';
+import { buildAppleSnapshotFromTracks } from '../apple.js';
+import { appleSourceIdentity } from '../auto-sync.js';
+
+export const APPLE_DEV_TOKEN_CACHE = path.join(DATA_DIR, 'apple-dev-token-cache.json');
 
 const DEFAULT_LIMIT = 12;
 const DEFAULT_BATCH_SIZE = 50;
@@ -36,7 +40,7 @@ let catalogCachePromise = null;
 let saveQueue = Promise.resolve();
 let appleSearchQueue = Promise.resolve();
 let lastAppleSearchAt = 0;
-let appleWebToken = null;
+let appleWebToken; // undefined: load disk cache once; null: rejected by upstream
 
 export async function searchAppleTracks(query, options = {}) {
   const keyword = String(query || '').trim();
@@ -326,9 +330,12 @@ function compactAppleEquivalentSong(song = {}) {
   };
 }
 
-async function getAppleWebToken() {
+export async function getAppleWebToken() {
+  if (process.env.APPLE_DEVELOPER_TOKEN?.trim()) return process.env.APPLE_DEVELOPER_TOKEN.trim();
+  if (appleWebToken === undefined) appleWebToken = await readJsonIfExists(APPLE_DEV_TOKEN_CACHE).catch(() => null);
   if (isReusableAppleWebToken(appleWebToken)) return appleWebToken.token;
   const home = await fetch(APPLE_MUSIC_WEB_URL, {
+    signal: AbortSignal.timeout(20000),
     headers: {
       accept: 'text/html,*/*',
       'user-agent': 'curl/8.0',
@@ -342,6 +349,7 @@ async function getAppleWebToken() {
   if (!scriptPath) throw new Error('Apple Music web token script not found');
   const scriptUrl = new URL(scriptPath, APPLE_MUSIC_WEB_URL);
   const script = await fetch(scriptUrl, {
+    signal: AbortSignal.timeout(20000),
     headers: {
       accept: 'application/javascript,*/*',
       'user-agent': 'curl/8.0',
@@ -355,11 +363,12 @@ async function getAppleWebToken() {
     token,
     expiresAt: decodeJwtExpiry(token),
   };
+  await writeJson(APPLE_DEV_TOKEN_CACHE, appleWebToken);
   return token;
 }
 
 function isReusableAppleWebToken(entry) {
-  return Boolean(entry?.token && (!entry.expiresAt || entry.expiresAt - Date.now() > 5 * 60 * 1000));
+  return Boolean(entry?.token && decodeJwtExpiry(entry.token) - Date.now() > 3600000);
 }
 
 function decodeJwtExpiry(token) {
@@ -370,6 +379,75 @@ function decodeJwtExpiry(token) {
   } catch {
     return 0;
   }
+}
+
+const AMP_ORIGIN = APPLE_WEB_API_URL;
+const LIBRARY = '/v1/me/library/playlists';
+
+async function appleLibraryPages(musicUserToken, endpoint, options) {
+  const token = await getAppleWebToken();
+  const seen = new Set();
+  const rows = [];
+  let expectedTotal = 0;
+  let next = new URL(endpoint, AMP_ORIGIN);
+  const pathname = next.pathname;
+  while (next) {
+    if (next.origin !== AMP_ORIGIN || next.pathname !== pathname || seen.has(next.href)) throw new Error('Apple 分页地址异常。');
+    seen.add(next.href);
+    const response = await (options.fetchImpl || fetch)(next.href, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, 'music-user-token': musicUserToken, origin: 'https://music.apple.com', referer: 'https://music.apple.com/' },
+      signal: AbortSignal.timeout(20000), redirect: 'error',
+    });
+    if (!response.ok) {
+      const expired = [401, 403].includes(response.status);
+      if (expired) appleWebToken = null;
+      throw Object.assign(new Error(`Apple Music HTTP ${response.status}`), { expired });
+    }
+    const page = await response.json().catch(() => { throw new Error('Apple Music 分页无法解析。'); });
+    if (!Array.isArray(page?.data) || page.errors?.length) throw new Error('Apple Music 分页不完整。');
+    rows.push(...page.data);
+    if (options.verifyOnly) break;
+    expectedTotal = Math.max(expectedTotal, Number(page.meta?.total) || 0);
+    next = page.next ? new URL(page.next, next) : null;
+    if ((next && !page.data.length) || (!next && expectedTotal > rows.length)) throw new Error('Apple Music 分页缺失。');
+  }
+  return rows;
+}
+
+export async function verifyAppleUserToken(musicUserToken, options = {}) {
+  await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=1`, { ...options, verifyOnly: true });
+  return true;
+}
+
+export async function fetchAppleLikedViaHttp(musicUserToken, options = {}) {
+  const playlists = await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=100`, options);
+  const selected = selectAppleFavoritePlaylist(playlists);
+  if (!selected) throw new Error('未找到 Apple Music 喜爱歌曲歌单。');
+  const { playlistId, catalogId } = selected;
+  const libraryUrl = `https://music.apple.com/library/playlist/${encodeURIComponent(playlistId)}`;
+  const catalogUrl = catalogId ? `https://music.apple.com/cn/playlist/favorite-songs/${encodeURIComponent(catalogId)}` : '';
+  const previous = options.source || options.current?.source || '';
+  const same = [catalogUrl, libraryUrl].some((url) => url && appleSourceIdentity(url) === appleSourceIdentity(previous))
+    || (!catalogId && options.current?.method === 'musickit-api' && options.current?.playlistId === playlistId);
+  const source = same && /^https:\/\/music\.apple\.com\//i.test(previous) ? previous : catalogUrl || libraryUrl;
+  const items = await appleLibraryPages(musicUserToken, `${LIBRARY}/${encodeURIComponent(playlistId)}/tracks?limit=100&include=catalog`, options);
+  const rows = items.map((item) => {
+    const catalog = item.relationships?.catalog?.data?.[0];
+    const attrs = { ...catalog?.attributes, ...item.attributes };
+    const id = attrs.playParams?.catalogId || catalog?.id || '';
+    return {
+      id: id || item.id, title: attrs.name, artist: attrs.artistName, album: attrs.albumName,
+      durationMs: attrs.durationInMillis, isrc: attrs.isrc || catalog?.attributes?.isrc,
+      artworkUrl: normalizeArtworkUrl(attrs.artwork?.url), previewUrl: attrs.previews?.[0]?.url,
+      raw: { libraryId: item.id, catalogId: id },
+    };
+  });
+  const snapshot = buildAppleSnapshotFromTracks(rows, source);
+  if (rows.length > 0 && snapshot.tracks.length < rows.length) {
+    throw new Error(`Apple Music 分页返回了 ${rows.length - snapshot.tracks.length} 首缺少标题或歌手的异常记录，已阻止覆盖可信快照。`);
+  }
+  return { ...snapshot, playlistId, method: 'musickit-api' };
 }
 
 async function searchItunesTracks(keyword, limit) {

@@ -609,6 +609,7 @@ function compactMirrorTrack(track) {
     durationMs: track.durationMs || null,
     isrc: track.isrc || null,
     songType: track.songType ?? null,
+    audioQuality: track.audioQuality ?? null,
     artworkUrl: trackArtworkUrl(track),
     previewUrl: track.platform === 'apple' ? trackPreviewUrl(track) : '',
     aliases: compactAliases(track.aliases),

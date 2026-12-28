@@ -31,7 +31,6 @@ const REQUIRED_SNIPPETS = [
   ['Agent MCP smoke', 'npm run smoke:agent-mcp'],
   ['Playwright browser install', 'npx playwright install chromium --with-deps'],
   ['React UI smoke', 'npm run smoke:react-ui'],
-  ['UI smoke', 'npm run smoke:ui'],
   ['Docker required smoke report', 'npm run smoke:docker -- --require-docker --write-report'],
   ['artifact upload action', 'actions/upload-artifact@v4'],
   ['Docker report artifact name', 'docker-smoke-report-node-24'],
@@ -59,11 +58,9 @@ const forbidden = FORBIDDEN_SNIPPETS
   .filter(([, snippet]) => text.includes(snippet))
   .map(([label]) => label);
 
-const hasNode24GatedUi = /if:\s*matrix\.node-version\s*==\s*'24\.x'[\s\S]*?run:\s*npm run smoke:ui/u.test(text);
 const hasNode24GatedReactUi = /if:\s*matrix\.node-version\s*==\s*'24\.x'[\s\S]*?run:\s*npm run smoke:react-ui/u.test(text);
 const hasNode24GatedDocker = /if:\s*matrix\.node-version\s*==\s*'24\.x'[\s\S]*?run:\s*npm run smoke:docker -- --require-docker --write-report/u.test(text);
 const hasNode24GatedDockerArtifact = /if:\s*matrix\.node-version\s*==\s*'24\.x'[\s\S]*?uses:\s*actions\/upload-artifact@v4[\s\S]*?name:\s*docker-smoke-report-node-24[\s\S]*?path:\s*reports\/docker-smoke\.json[\s\S]*?if-no-files-found:\s*error/u.test(text);
-if (!hasNode24GatedUi) missing.push('Node 24 gated UI smoke');
 if (!hasNode24GatedReactUi) missing.push('Node 24 gated React UI smoke');
 if (!hasNode24GatedDocker) missing.push('Node 24 gated Docker smoke report');
 if (!hasNode24GatedDockerArtifact) missing.push('Node 24 gated Docker smoke artifact upload');

@@ -21,7 +21,7 @@ const SOURCE_PLATFORM = 'apple';
 const TARGET_PLATFORMS = new Set(['qq', 'netease']);
 const PLAN_ACTIONS = new Set(['keep', 'add', 'remove', 'review']);
 const PLAN_STATUSES = new Set(['ready', 'needs_resolution', 'needs_review', 'not_found']);
-const RUN_STATUSES = new Set(['preview', 'running', 'completed', 'failed']);
+const RUN_STATUSES = new Set(['preview', 'running', 'completed', 'partial', 'failed']);
 const SYNC_MODE = 'policy_sync';
 const SYNC_POLICIES = new Set(['canonical_mirror', 'union_convergence', 'managed_bidirectional', 'read_only_analysis']);
 const SYNC_PLATFORMS = new Set(['apple', 'qq', 'netease']);
@@ -30,8 +30,8 @@ const SYNC_OPERATION_STATUSES = new Set(['ready', 'needs_resolution', 'needs_rev
 const TOMBSTONE_ACTIONS = new Set(['confirm_global_delete', 'ignore', 'restore', 'current_platform_only']);
 const SYNC_POLICY_DELETE_MODES = new Set(['ask', 'manual', 'never', 'confirm_each']);
 const AGENT_TRACE_FEEDBACK_LABELS = new Set(['useful', 'not_enough_evidence', 'incorrect']);
-const AUTO_SYNC_STATUSES = new Set(['never', 'disabled', 'running', 'completed', 'attention', 'failed', 'skipped']);
-const AUTO_SYNC_RUN_STATUSES = new Set(['completed', 'attention', 'failed', 'skipped']);
+const AUTO_SYNC_RUN_STATUSES = new Set(['completed', 'partial', 'attention', 'failed', 'skipped']);
+const AUTO_SYNC_STATUSES = new Set(['never', 'disabled', 'running', ...AUTO_SYNC_RUN_STATUSES]);
 const AUTO_SYNC_TRIGGERS = new Set(['manual', 'scheduled', 'startup']);
 const PLAN_SUMMARY_KEYS = [
   'total',
@@ -402,6 +402,17 @@ export function validateAutoSyncState(state) {
   if (!Number.isInteger(state.maxSourceAgeMinutes) || state.maxSourceAgeMinutes < 60 || state.maxSourceAgeMinutes > 10080) {
     addError(report, '$.maxSourceAgeMinutes', 'Auto-sync source age must be an integer from 60 to 10080 minutes.');
   }
+  for (const key of ['aiAutoResolve', 'aiAutoResolveConsent', 'preferHighQuality']) {
+    if (state[key] !== undefined && typeof state[key] !== 'boolean') addError(report, `$.${key}`, 'Expected boolean.');
+  }
+  if (state.aiAutoResolve && state.aiAutoResolveConsent !== true) addError(report, '$.aiAutoResolveConsent', 'Explicit AI consent is required.');
+  if (state.aiMinConfidence !== undefined && !(Number.isFinite(state.aiMinConfidence) && state.aiMinConfidence >= 0.85 && state.aiMinConfidence <= 0.99)) {
+    addError(report, '$.aiMinConfidence', 'Expected confidence from 0.85 to 0.99.');
+  }
+  if (state.consecutiveFailures !== undefined && !(Number.isInteger(state.consecutiveFailures) && state.consecutiveFailures >= 0)) {
+    addError(report, '$.consecutiveFailures', 'Expected a nonnegative integer.');
+  }
+  validateTimestamp(report, '$.backoffUntil', state.backoffUntil, { required: false });
   if (state.enabled) validateTimestamp(report, '$.nextRunAt', state.nextRunAt, { required: true });
   else if (state.nextRunAt) addWarning(report, '$.nextRunAt', 'Disabled auto-sync should not retain a next run timestamp.');
   validateTimestamp(report, '$.lastRunAt', state.lastRunAt, { required: false });
@@ -475,6 +486,7 @@ export function validateAiProviderState(state) {
   if (state.model !== undefined && typeof state.model !== 'string') {
     addError(report, '$.model', 'AI model must be a string when present.');
   }
+  if (state.enableThinking !== undefined && typeof state.enableThinking !== 'boolean') addError(report, '$.enableThinking', 'AI thinking must be boolean.');
   if (state.batchSize !== undefined && !isPositiveInteger(state.batchSize)) {
     addError(report, '$.batchSize', 'AI batch size must be a positive integer when present.');
   }
@@ -961,7 +973,7 @@ function validateMirrorRun(report, run, index) {
     addError(report, `${base}.dryRun`, 'Mirror run dryRun must be boolean.');
   }
   if (run.status !== undefined && !RUN_STATUSES.has(run.status)) {
-    addError(report, `${base}.status`, 'Mirror run status must be preview, running, completed, or failed.');
+    addError(report, `${base}.status`, 'Mirror run status must be preview, running, completed, partial, or failed.');
   }
   if (run.runId !== undefined && !nonEmptyString(run.runId)) {
     addError(report, `${base}.runId`, 'Mirror run id must be non-empty when present.');
@@ -1004,7 +1016,7 @@ function validateSyncRun(report, run, index) {
     addError(report, `${base}.dryRun`, 'Sync run dryRun must be boolean.');
   }
   if (run.status !== undefined && !RUN_STATUSES.has(run.status)) {
-    addError(report, `${base}.status`, 'Sync run status must be preview, running, completed, or failed.');
+    addError(report, `${base}.status`, 'Sync run status must be preview, running, completed, partial, or failed.');
   }
   if (run.runId !== undefined && !nonEmptyString(run.runId)) {
     addError(report, `${base}.runId`, 'Sync run id must be non-empty when present.');

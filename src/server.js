@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 import './env.js';
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { createAccessControl } from './access-control.js';
+import { getBark } from './notify-bark.js';
+import { isAutoSyncDue } from './auto-sync.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { URL } from 'node:url';
 import {
+  PRODUCT_VERSION, ensureSingleTargetQQMigration, isAutoSyncRunning, withProductWrite,
+  checkQQHealth, updateAppleToken, refreshAppleSnapshotForAutoSync, getQualityAudit, scanQualityUpgrades,
+  updateBarkSettings, sendBarkTest,
   fetchPlatformSnapshots,
   generateMatchReport,
   getState,
@@ -90,7 +98,7 @@ import {
 } from './qq-edge.js';
 import { createObservability } from './observability.js';
 import { listQQPlaylists } from './providers/qq.js';
-import { WEB_APP_DIST_DIR, WEB_DIR, ensureDirs, formatErrorMessage, parsePort, pathExists } from './utils.js';
+import { WEB_APP_DIST_DIR, ensureDirs, formatErrorMessage, parsePort, pathExists } from './utils.js';
 
 const cliPort = process.argv[2];
 const PORT = parsePort(process.env.PORT || cliPort, { name: process.env.PORT ? 'PORT' : 'port', defaultValue: 4319 });
@@ -103,13 +111,17 @@ const MIME = {
   '.svg': 'image/svg+xml; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
 };
-const LEGACY_ASSET_PATHS = new Set([
-  '/app.js',
-  '/product-app.js',
-  '/styles.css',
-  '/product.css',
-  '/mark.svg',
+const access = createAccessControl(process.env.MUSIC_LIKES_SYNC_ACCESS_TOKEN?.trim());
+const unauthorized = { ok: false, error: '需要输入访问口令', authRequired: true };
+const progressContext = new AsyncLocalStorage();
+const tasks = new Map([
+  ['/api/auto-sync/run', '自动同步'], ['/api/snapshot', '刷新快照'], ['/api/apple/refresh', '刷新 Apple Music'],
+  ['/api/apple/browser/capture', '读取 Apple Music'], ['/api/apple/connect/start', '连接 Apple Music'], ['/api/apple/connect/check', '连接 Apple Music'],
+  ['/api/sync/check', '检查同步'], ['/api/sync/resolve-additions', '搜索候选'], ['/api/sync/convergence', '收敛核对'],
+  ['/api/sync/execute-additions', '执行新增'], ['/api/sync/execute-deletions', '执行删除'], ['/api/sync/backups/restore', '恢复备份'],
+  ['/api/sync/plan', '生成写入计划'], ['/api/sync/write', '平台写入'], ['/api/sync/netease', '平台写入'],
 ]);
 let syncProgress = {
   active: false,
@@ -126,12 +138,16 @@ let syncProgress = {
 let autoSyncTimer = null;
 
 await ensureDirs();
+await ensureSingleTargetQQMigration();
 const observability = createObservability({ getSyncProgress: () => syncProgress });
 
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      return sendJson(res, 200, { ok: true, status: 'ok', version: PRODUCT_VERSION, uptimeSec: Math.floor(process.uptime()), autoSyncRunning: isAutoSyncRunning() });
+    }
     if (req.method === 'GET' && url.pathname === '/metrics') {
       return await observability.handleMetrics(res);
     }
@@ -139,7 +155,13 @@ const server = http.createServer(async (req, res) => {
     return await observability.observeRequest(req, res, url, async () => {
       try {
         if (url.pathname.startsWith('/api/')) {
-          return await handleApi(req, res, url);
+          assertApiOriginAndContentType(req);
+          if (url.pathname === '/api/auth/session') return await handleSession(req, res);
+          if (!access.authenticated(req)) return sendJson(res, 401, unauthorized);
+          const task = req.method === 'POST' && tasks.get(url.pathname);
+          if (!task) return await handleApi(req, res, url);
+          if (url.pathname === '/api/auto-sync/run' && isAutoSyncRunning()) throw httpError(409, '自动同步任务正在运行。');
+          return await withProductWrite(() => trackProgress(task, () => handleApi(req, res, url)));
         }
 
         return await serveStatic(req, res, url);
@@ -147,11 +169,6 @@ const server = http.createServer(async (req, res) => {
         if (res.headersSent) {
           res.destroy(error);
           return null;
-        }
-        if ((req.url || '').startsWith('/api/sync/')) {
-          finishSyncProgress({
-            error: formatErrorMessage(error),
-          });
         }
         const status = error.httpStatus || 500;
         return sendJson(res, status, {
@@ -165,11 +182,6 @@ const server = http.createServer(async (req, res) => {
       res.destroy(error);
       return null;
     }
-    if ((req.url || '').startsWith('/api/sync/')) {
-      finishSyncProgress({
-        error: formatErrorMessage(error),
-      });
-    }
     const status = error.httpStatus || 500;
     return sendJson(res, status, {
       ok: false,
@@ -180,6 +192,9 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`music-likes-sync web UI: http://${HOST}:${PORT}`);
+  if (!['127.0.0.1', 'localhost', '::1'].includes(HOST) && !access.enabled) {
+    console.warn('[security] Server is bound to a non-loopback address without MUSIC_LIKES_SYNC_ACCESS_TOKEN. Configure an access token or reverse-proxy authentication.');
+  }
   startAutoSyncScheduler();
 });
 
@@ -203,10 +218,8 @@ async function runAutoSyncTick() {
   try {
     const state = await getProductAutoSyncState({ limit: 1 });
     const automation = state.automation || {};
-    const nextRunAt = Date.parse(automation.nextRunAt || '');
-    const due = automation.enabled && (Number.isNaN(nextRunAt) || nextRunAt <= Date.now());
-    if (due && !automation.running) {
-      await runProductAutoSync({ trigger: 'scheduled' });
+    if (isAutoSyncDue(automation) && !automation.running) {
+      await withProductWrite(() => trackProgress('自动同步', () => runProductAutoSync({ trigger: 'scheduled' })));
     }
   } catch (error) {
     console.error(`auto-sync scheduler: ${formatErrorMessage(error)}`);
@@ -215,7 +228,43 @@ async function runAutoSyncTick() {
   }
 }
 
+async function handleSession(req, res) {
+  let authenticated = access.authenticated(req);
+  if (req.method === 'POST') {
+    const body = await readJsonBody(req);
+    authenticated = access.login(res, body.token ?? body.accessToken ?? body.password, req);
+    if (!authenticated) return sendJson(res, 401, unauthorized);
+  } else if (req.method === 'DELETE') {
+    access.logout(req, res);
+    authenticated = !access.enabled;
+  } else if (req.method !== 'GET') throw httpError(405, 'Method not allowed');
+  const data = { enabled: access.enabled, authEnabled: access.enabled, authenticated };
+  return sendJson(res, 200, { ok: true, ...data, authRequired: !authenticated, data });
+}
+
 async function handleApi(req, res, url) {
+  const reply = (data) => sendJson(res, 200, { ok: true, data, warnings: [] });
+  const route = `${req.method} ${url.pathname}`;
+  switch (route) {
+    case 'POST /api/qq/check-health': {
+      const health = await checkQQHealth();
+      return reply({ ...health, ok: health.status === 'ready', accountLabel: health.uinMasked, songCount: health.trackCount, message: health.error });
+    }
+    case 'POST /api/apple/token': {
+      const body = await readJsonBody(req);
+      return reply(await updateAppleToken(body.musicUserToken ?? body.token ?? '', { skipVerify: body.skipVerify }));
+    }
+    case 'DELETE /api/apple/token': return reply(await updateAppleToken(null));
+    case 'POST /api/apple/refresh': {
+      const snapshot = await refreshAppleSnapshotForAutoSync();
+      return reply({ tracks: snapshot.tracks.length, count: snapshot.tracks.length, fetchedAt: snapshot.fetchedAt, method: snapshot.method || 'musickit-api' });
+    }
+    case 'GET /api/quality/audit': return reply(await getQualityAudit());
+    case 'POST /api/quality/scan-upgrades': return reply(await scanQualityUpgrades(await readJsonBody(req)));
+    case 'GET /api/notify/bark': return reply(await getBark());
+    case 'POST /api/notify/bark': return reply(await updateBarkSettings(await readJsonBody(req)));
+    case 'POST /api/notify/bark/test': return reply(await sendBarkTest());
+  }
   if (req.method === 'GET' && url.pathname === '/api/sync/progress') {
     return sendJson(res, 200, { ok: true, progress: syncProgress });
   }
@@ -237,6 +286,10 @@ async function handleApi(req, res, url) {
       refreshApple: body.refreshApple,
       refreshTargets: body.refreshTargets,
       autoExecuteAdditions: body.autoExecuteAdditions,
+      aiAutoResolve: body.aiAutoResolve ?? body.aiAutoResolveEnabled,
+      aiAutoResolveConsent: body.aiAutoResolveConsent,
+      aiMinConfidence: body.aiMinConfidence ?? body.aiAutoResolveMinConfidence,
+      preferHighQuality: body.preferHighQuality,
       requireBaseline: body.requireBaseline,
       maxSourceAgeMinutes: body.maxSourceAgeMinutes,
     });
@@ -335,11 +388,14 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/resolve-additions') {
     const body = await readJsonBody(req);
     const result = await resolveProductSyncAdditions({
+      preferHighQuality: body.preferHighQuality,
+      onProgress: (progress) => updateSyncProgress({ done: progress.processed, total: progress.total }),
       operationIds: body.operationIds,
       target: body.target,
       targets: Array.isArray(body.targets) ? body.targets : undefined,
       playlistId: body.playlistId,
       resolveLimit: body.resolveLimit,
+      minimumScoreMargin: body.minimumScoreMargin,
       limit: body.limit,
       searchLimit: body.searchLimit,
       threshold: body.threshold,
@@ -358,6 +414,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/additions/review') {
     const body = await readJsonBody(req);
     const result = await reviewProductAddCandidates({
+      provider: body.provider, baseUrl: body.baseUrl, apiKey: body.apiKey, enableThinking: body.enableThinking,
       consent: body.consent,
       operationIds: body.operationIds,
       targets: body.targets,
@@ -374,6 +431,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/identity/review') {
     const body = await readJsonBody(req);
     const result = await reviewProductIdentityCandidates({
+      provider: body.provider, baseUrl: body.baseUrl, apiKey: body.apiKey, enableThinking: body.enableThinking,
       consent: body.consent,
       operationIds: body.operationIds,
       targets: body.targets,
@@ -419,6 +477,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/identity-decision') {
     const body = await readJsonBody(req);
     const result = await applyProductIdentityDecision({
+      previewId: body.previewId,
       operationId: body.operationId,
       action: body.action,
       target: body.target,
@@ -432,6 +491,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/addition-decision') {
     const body = await readJsonBody(req);
     const result = await applyProductAddCandidateDecision({
+      previewId: body.previewId,
       operationId: body.operationId,
       action: body.action,
       alternativeIndex: body.alternativeIndex,
@@ -446,6 +506,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/addition-decisions') {
     const body = await readJsonBody(req);
     const result = await applyProductAddCandidateDecisionBatch({
+      previewId: body.previewId,
       operationIds: body.operationIds,
       action: body.action,
     });
@@ -488,6 +549,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/tombstones') {
     const body = await readJsonBody(req);
     const result = await saveProductTombstoneDecision({
+      previewId: body.previewId,
       key: body.key || body.tombstoneKey,
       operationId: body.operationId,
       action: body.action || body.tombstoneAction,
@@ -525,6 +587,10 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/confirm-deletions') {
     const body = await readJsonBody(req);
     const result = await confirmProductSyncDeletions({
+      confirmed: body.confirmed,
+      previewId: body.previewId,
+      playlistId: body.playlistId,
+      targetTrackKeys: body.targetTrackKeys,
       operationIds: body.operationIds,
       confirmText: body.confirmText,
       target: body.target,
@@ -541,6 +607,8 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/execute-additions') {
     const body = await readJsonBody(req);
     const result = await executeProductSyncAdditions({
+      preferHighQuality: body.preferHighQuality,
+      minimumScoreMargin: body.minimumScoreMargin,
       dryRun: body.dryRun,
       operationIds: body.operationIds,
       target: body.target,
@@ -565,6 +633,9 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/execute-deletions') {
     const body = await readJsonBody(req);
     const result = await executeProductSyncDeletions({
+      confirmationId: body.confirmationId,
+      previewId: body.previewId,
+      targetTrackKeys: body.targetTrackKeys,
       dryRun: body.dryRun,
       operationIds: body.operationIds,
       target: body.target,
@@ -673,7 +744,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {
       ok: true,
       message: `Apple Music 已导入 ${apple.tracks.length} 首`,
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
@@ -685,7 +756,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {
       ok: true,
       message: `Apple Music 链接已抓取 ${apple.tracks.length} 首`,
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
@@ -694,7 +765,7 @@ async function handleApi(req, res, url) {
     const existing = await checkAppleMusicBrowserConnection({ sourceUrl });
     if (existing.ready) {
       const connected = await completeAppleBrowserConnection(existing);
-      return sendJson(res, 200, { ok: true, ...connected, state: await getState() });
+      return sendJson(res, 200, { ok: true, ...connected, state: await getState({ product: true }) });
     }
     await openAppleMusicBrowser(sourceUrl || '', { headless: false });
     const status = await checkAppleMusicBrowserConnection({ sourceUrl });
@@ -702,7 +773,7 @@ async function handleApi(req, res, url) {
       ok: true,
       message: status.message,
       status: publicAppleConnectionStatus(status),
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
@@ -714,12 +785,12 @@ async function handleApi(req, res, url) {
         ok: true,
         message: status.message,
         status: publicAppleConnectionStatus(status),
-        state: await getState(),
+        state: await getState({ product: true }),
       });
     }
 
     const connected = await completeAppleBrowserConnection(status);
-    return sendJson(res, 200, { ok: true, ...connected, state: await getState() });
+    return sendJson(res, 200, { ok: true, ...connected, state: await getState({ product: true }) });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/apple/browser/open') {
@@ -729,7 +800,7 @@ async function handleApi(req, res, url) {
       ok: true,
       message: 'Apple 登录窗口已打开。登录完成后回到这里点“抓取 Apple 页面”。',
       browser,
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
@@ -746,7 +817,7 @@ async function handleApi(req, res, url) {
         url: capture.url,
         count: capture.count,
       },
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
@@ -754,7 +825,7 @@ async function handleApi(req, res, url) {
     const body = await readJsonBody(req);
     const state = await saveCookies({
       appleCookie: body.appleCookie,
-      qqCookie: body.qqCookie,
+      qqCookie: body.qqCookie ?? body.qq,
       neteaseCookie: body.neteaseCookie,
     });
     return sendJson(res, 200, { ok: true, message: 'Cookie 已保存到本地 data 目录', state });
@@ -788,7 +859,7 @@ async function handleApi(req, res, url) {
         if (body.force !== true) qr = await startQQMusicQrLogin({ force: true });
       }
     }
-    let state = await getState();
+    let state = await getState({ product: true });
     if (qr.done && qr.capture?.cookie) {
       state = await saveCookies({ qqCookie: qr.capture.cookie });
     }
@@ -808,7 +879,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/qq/qr/check') {
     const body = await readJsonBody(req);
     const status = await checkQQMusicQrLogin(body.key);
-    let state = await getState();
+    let state = await getState({ product: true });
     if (status.done && status.capture?.cookie) {
       try {
         await listQQPlaylists(status.capture.cookie);
@@ -842,13 +913,13 @@ async function handleApi(req, res, url) {
       ok: true,
       message: '腾讯官方登录页已打开。可使用本机 QQ/微信快捷登录，完成后这里会自动继续。',
       browser,
-      state: await getState(),
+      state: await getState({ product: true }),
     });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/qq/browser/check') {
     const status = await checkQQMusicBrowserLogin();
-    let state = await getState();
+    let state = await getState({ product: true });
     let qqCookie = null;
     if (status.done && status.capture?.cookie) {
       state = await saveCookies({ qqCookie: status.capture.cookie });
@@ -932,7 +1003,7 @@ async function handleApi(req, res, url) {
     const body = await readJsonBody(req);
     const snapshots = await fetchPlatformSnapshots({
       qq: body.qq !== false,
-      netease: body.netease !== false,
+      netease: body.netease === true,
       qqUin: body.qqUin,
       qqPlaylistId: body.qqPlaylistId,
       neteaseUid: body.neteaseUid,
@@ -943,7 +1014,7 @@ async function handleApi(req, res, url) {
       ok: true,
       message: '平台快照已更新',
       snapshots: summarizeSnapshots(snapshots),
-      state: await getState(),
+      state: await getState({ product: body.netease !== true }),
     });
   }
 
@@ -1080,6 +1151,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/provider') {
     const body = await readJsonBody(req);
     const result = await saveProductAiProviderState({
+      apiKey: body.apiKey, clearApiKey: body.clearApiKey, enableThinking: body.enableThinking ?? body.thinking,
       provider: body.provider,
       model: body.model,
       baseUrl: body.baseUrl,
@@ -1095,6 +1167,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/provider/test') {
     const body = await readJsonBody(req);
     const result = await testProductAiProvider({
+      enableThinking: body.enableThinking ?? body.thinking,
       consent: body.consent,
       provider: body.provider,
       model: body.model,
@@ -1425,6 +1498,9 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'POST' && url.pathname === '/api/mirror/apply') {
     const body = await readJsonBody(req);
+    if (body.dryRun === false && (body.includeRemove || !Array.isArray(body.actions) || !body.actions.length || body.actions.some((action) => action !== 'add'))) {
+      throw httpError(409, '真实删除请使用同步预览的安全确认与删除接口。');
+    }
     const result = await runMirrorSyncPlan({
       dryRun: body.dryRun,
       actions: Array.isArray(body.actions) ? body.actions : [],
@@ -1546,48 +1622,11 @@ async function serveStatic(req, res, url) {
     return sendText(res, 400, 'Bad request');
   }
 
-  if (pathname === '/workbench' || pathname.startsWith('/workbench/')) {
-    return serveLegacyWorkbench(req, res, pathname);
-  }
-
-  if (LEGACY_ASSET_PATHS.has(pathname)) {
-    return serveLegacyStatic(req, res, pathname);
-  }
-
   if (pathname === '/app' || pathname.startsWith('/app/')) {
     return serveReactApp(req, res, pathname, { basePath: '/app' });
   }
 
   return serveReactApp(req, res, pathname, { basePath: '' });
-}
-
-async function serveLegacyWorkbench(req, res, pathname) {
-  const appPath = pathname === '/workbench' || pathname === '/workbench/'
-    ? '/index.html'
-    : pathname.slice('/workbench'.length) || '/index.html';
-  return serveLegacyStatic(req, res, appPath);
-}
-
-async function serveLegacyStatic(req, res, pathname) {
-  if (pathname === '/') pathname = '/index.html';
-  const filePath = path.resolve(WEB_DIR, `.${pathname}`);
-  const relative = path.relative(WEB_DIR, filePath);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    return sendText(res, 403, 'Forbidden');
-  }
-
-  if (!(await pathExists(filePath))) {
-    return sendText(res, 404, 'Not found');
-  }
-
-  const ext = path.extname(filePath);
-  const body = await fs.readFile(filePath);
-  res.writeHead(200, {
-    'content-type': MIME[ext] || 'application/octet-stream',
-    'cache-control': 'no-store',
-  });
-  if (req.method === 'HEAD') return res.end();
-  return res.end(body);
 }
 
 async function serveReactApp(req, res, pathname, options = {}) {
@@ -1620,6 +1659,41 @@ async function serveReactApp(req, res, pathname, options = {}) {
   });
   if (req.method === 'HEAD') return res.end();
   return res.end(body);
+}
+
+function assertApiOriginAndContentType(req) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (fetchSite === 'cross-site') {
+    throw httpError(403, '已拦截跨站请求。');
+  }
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) {
+    let originHost = '';
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      throw httpError(403, '非法请求来源。');
+    }
+    const allowedHosts = new Set([String(req.headers.host || '').trim().toLowerCase()].filter(Boolean));
+    const publicBase = String(process.env.PUBLIC_BASE_URL || '').trim();
+    if (publicBase) {
+      try {
+        allowedHosts.add(new URL(publicBase).host.toLowerCase());
+      } catch {}
+    }
+    if (!allowedHosts.has(originHost)) {
+      throw httpError(403, '已拦截跨源写入请求。');
+    }
+  }
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+    const contentType = String(req.headers['content-type'] || '').trim().toLowerCase();
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if ((contentLength > 0 || contentType) && !contentType.startsWith('application/json')) {
+      throw httpError(415, '写入接口仅接受 application/json 请求体。');
+    }
+  }
 }
 
 async function readJsonBody(req) {
@@ -1796,9 +1870,25 @@ function platformLabel(target) {
   return target === 'qq' ? 'QQ 音乐' : '网易云';
 }
 
+function trackProgress(title, work) {
+  const runToken = randomUUID();
+  return progressContext.run(runToken, async () => {
+    startSyncProgress(title, title);
+    try {
+      const result = await work();
+      if (syncProgress.active) finishSyncProgress();
+      return result;
+    } catch (error) {
+      finishSyncProgress({ error: formatErrorMessage(error) });
+      throw error;
+    }
+  });
+}
+
 function startSyncProgress(title, phase) {
   const now = new Date().toISOString();
   syncProgress = {
+    runToken: progressContext.getStore(),
     active: true,
     title,
     phase,
@@ -1813,6 +1903,7 @@ function startSyncProgress(title, phase) {
 }
 
 function updateSyncProgress(progress = {}) {
+  if (!syncProgress.active || syncProgress.runToken !== progressContext.getStore()) return;
   syncProgress = {
     ...syncProgress,
     ...progress,
@@ -1822,6 +1913,7 @@ function updateSyncProgress(progress = {}) {
 }
 
 function finishSyncProgress(progress = {}) {
+  if (!syncProgress.active || syncProgress.runToken !== progressContext.getStore()) return;
   const now = new Date().toISOString();
   syncProgress = {
     ...syncProgress,

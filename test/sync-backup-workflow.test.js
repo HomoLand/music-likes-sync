@@ -18,6 +18,7 @@ describe('product sync backup workflow', () => {
     current.netease.tracks = [current.netease.tracks[1], track('netease', 'n-extra')];
     const calls = { add: 0, live: 0 };
     const dependencies = {
+      acquireLock: async () => ({ release: async () => {} }),
       ensureDirs: async () => {},
       readBackupState: async () => state,
       writeBackupState: async (next) => { state = next; },

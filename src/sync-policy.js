@@ -75,7 +75,7 @@ export function buildSyncPolicyPlan(input = {}) {
       generatedAt,
       snapshots,
       source: input.source || 'apple',
-      targets: input.targets || participants.filter((platform) => platform !== (input.source || 'apple')),
+      targets: input.targets || ['qq'],
       thresholds,
       reviewDecisions: input.reviewDecisions,
     });
@@ -884,6 +884,8 @@ function compactPolicyTrack(track) {
     durationMs: track.durationMs || null,
     duration: track.duration || '',
     isrc: track.isrc || null,
+    songType: track.songType ?? null,
+    audioQuality: track.audioQuality ?? null,
     artworkUrl: trackArtworkUrl(track),
     aliases: track.aliases || null,
     metadata: compactPolicyTrackMetadata(track.metadata),

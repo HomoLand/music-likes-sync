@@ -11,11 +11,38 @@ export function rankTrackCandidates(sourceTrack, candidateTracks = []) {
 }
 
 export function classifyTrackCandidates(sourceTrack, candidateTracks = [], options = {}) {
-  return classifyPreparedTrackCandidates(
+  const decision = classifyPreparedTrackCandidates(
     prepareCandidateTrack(sourceTrack),
     candidateTracks.map(prepareCandidateTrack),
     options,
   );
+  return options.preferHighQuality === true || options.addResolution === true
+    ? preferRecordingQuality(sourceTrack, decision, options) : decision;
+}
+
+// Freeze the identity decision first. Quality cannot resolve ambiguity between recordings.
+export function preferRecordingQuality(source, decision, options = {}) {
+  const anchor = decision.best;
+  if (!anchor || decision.status === 'missing') return decision;
+  const safe = [anchor];
+  if (options.preferHighQuality && decision.status === 'match') {
+    for (const candidate of decision.rankedCandidates.slice(1)) {
+      if (candidate.score.total >= (options.threshold ?? 0.82)
+        && interchangeableRecordingCandidates(source, anchor, candidate)) safe.push(candidate);
+    }
+  }
+  const playability = ({ track }) => track.audioQuality?.playable === true ? 2 : track.audioQuality?.playable === false ? 0 : 1;
+  safe.sort((a, b) => playability(b) - playability(a)
+    || (b.track.audioQuality?.rank ?? -1) - (a.track.audioQuality?.rank ?? -1)
+    || b.score.total - a.score.total || a.providerRank - b.providerRank);
+  const best = safe[0];
+  const rankedCandidates = [...safe, ...decision.rankedCandidates.filter((item) => !safe.includes(item))];
+  const runnerUp = rankedCandidates[1] || null;
+  return {
+    ...decision, best, rankedCandidates, runnerUp,
+    scoreMargin: runnerUp ? round(best.score.total - runnerUp.score.total) : null,
+    ...(playability(best) === 0 ? { status: 'review', ambiguityReason: 'target_unplayable' } : {}),
+  };
 }
 
 export function compareAppleToPlatform(appleTracks, platformTracks, options = {}) {
@@ -154,7 +181,7 @@ function compareCandidateScores(left, right) {
 }
 
 function hasCloseCompetingCandidate(source, best, runnerUp, reviewThreshold, options) {
-  const minimumMargin = Number(options.minimumScoreMargin || 0);
+  const minimumMargin = Number(options.minimumScoreMargin ?? 0.04);
   if (!best || !runnerUp || !Number.isFinite(minimumMargin) || minimumMargin <= 0) return false;
   if (best.score.isrc === 1 || best.score.appleEquivalentFingerprint || best.score.catalogTrackFingerprint) return false;
   if (runnerUp.score.total < reviewThreshold) return false;
@@ -164,10 +191,16 @@ function hasCloseCompetingCandidate(source, best, runnerUp, reviewThreshold, opt
 }
 
 function interchangeableRecordingCandidates(source, left, right) {
-  if (!left.score.recordingFingerprint || !right.score.recordingFingerprint) return false;
   if (left.score.versionCueConflict || right.score.versionCueConflict) return false;
   if (left.score.isrcConflict || right.score.isrcConflict) return false;
-  return scoreTrack(left.track, right.track).recordingFingerprint
+  const pair = scoreTrack(left.track, right.track);
+  if (pair.versionCueConflict || pair.isrcConflict) return false;
+  if (left.score.isrc === 1 && right.score.isrc === 1) return true;
+  // Duplicate provider rows can omit album metadata entirely. Require exact remaining evidence.
+  if ((!left.track.album || !right.track.album) && left.track.durationMs === right.track.durationMs
+    && [left.score, right.score, pair].every((score) => score.title === 1 && score.artist === 1 && score.duration === 1)) return true;
+  if (!left.score.recordingFingerprint || !right.score.recordingFingerprint) return false;
+  return pair.recordingFingerprint
     || (
       bestFieldSimilarity(source, left.track, 'title') >= 0.95
       && bestFieldSimilarity(source, right.track, 'title') >= 0.95
@@ -617,6 +650,8 @@ export function compactTrack(track) {
   return {
     id: track.id,
     mid: track.mid,
+    songType: track.songType ?? null,
+    audioQuality: track.audioQuality ?? null,
     title: track.title,
     artist: track.artist,
     album: track.album,

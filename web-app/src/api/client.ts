@@ -1,188 +1,199 @@
 import type {
-  AgentChatResult,
-  AgentFeedbackLabel,
-  AgentSessionsResult,
-  AgentTraceFeedbackResult,
-  AiProviderSummary,
-  AiProviderTestResult,
-  BaselineSaveResult,
-  BrowserConnectionStatus,
-  ConvergenceSummary,
-  DeleteConfirmationResult,
-  ExecutionActionSummary,
-  LiveValidationSummary,
-  LiveValidationRunResult,
-  MusicCandidateSummary,
-  MusicProfileResult,
-  NamedCountSummary,
-  RecommendationResult,
-  SimilarTracksResult,
+  ActivityEntry,
   AdditionDecisionAction,
   AdditionDecisionResult,
-  IdentityDecisionAction,
-  IdentityDecisionResult,
-  AddDecisionSummary,
   AddResolutionSummary,
+  AiExplainResult,
+  AiProviderConfig,
+  AiProviderTestResult,
+  AppleConnectionResult,
+  AppleTokenResult,
   AppStateSummary,
+  AuthSessionState,
   AutoSyncRunSummary,
   AutoSyncStateResult,
   AutoSyncSummary,
-  AppleConnectionResult,
+  BarkSettings,
+  BarkTestResult,
+  BrowserConnectionStatus,
   ConnectionActionResult,
-  NeteaseQrSession,
-  NeteaseQrStatus,
+  DeleteConfirmationResult,
+  IdentityDecisionAction,
+  IdentityDecisionResult,
   PlatformKey,
   PlatformStatus,
   PlatformSummary,
-  QQBrowserLoginResult,
-  QQQrSession,
-  QQPlaylistSummary,
-  QQPlaylistsResult,
   PreviewBucketId,
   PreviewBucketSummary,
   PreviewTrackItem,
+  QQBrowserLoginResult,
+  QQHealthResult,
+  QQPlaylistSummary,
+  QQPlaylistsResult,
+  QQQrSession,
+  QualityAuditResult,
+  QualityAuditTrack,
+  QualityScanResult,
+  QualitySummary,
+  QualityTier,
+  ReleaseCheckResult,
   ResolveAdditionsResult,
   ReviewAdditionsResult,
-  ReviewIdentityResult,
-  SyncConvergenceResult,
-  SyncExecutionResult,
-  SyncCheckResult,
   SyncBackupCreateResult,
   SyncBackupRestoreResult,
   SyncBackupStateResult,
   SyncBackupSummary,
-  SyncModeId,
-  SyncModeSummary,
+  SyncCheckResult,
+  SyncExecutionResult,
   SyncPreviewDetails,
+  SyncProgressState,
   TombstoneAction,
-  TombstoneDecisionResult,
   TrackMediaResult,
   TrackMediaRole,
   TrackSummary,
 } from './types';
+import { translateCode } from '../utils/format';
 
-interface RawAppStateResponse {
-  ok?: boolean;
-  data?: {
-    platforms?: unknown;
-    policy?: Record<string, unknown>;
-    syncMode?: Record<string, unknown>;
-    modes?: unknown[];
-    preview?: Record<string, unknown>;
-    latestPreview?: Record<string, unknown>;
-    lastSyncRun?: Record<string, unknown> | null;
-    baseline?: Record<string, unknown>;
-    validation?: {
-      live?: {
-        targets?: Record<string, unknown>;
-      };
-    };
-    nextAction?: string;
-    autoSync?: Record<string, unknown>;
-  };
+export class AuthRequiredError extends Error {
+  readonly authRequired = true;
+
+  constructor(message = '请输入访问口令解锁工作台') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
 }
 
-interface RawApiResponse {
-  ok?: boolean;
-  data?: Record<string, unknown>;
-  error?: string;
-  message?: string;
-}
+const DEFAULT_TARGETS: PlatformKey[] = ['qq'];
 
 const PLATFORM_LABELS: Record<PlatformKey, string> = {
   apple: 'Apple Music',
   qq: 'QQ 音乐',
-  netease: '网易云音乐',
 };
 
-const NEXT_ACTION_COPY: Record<string, string> = {
-  choose_sync_mode: '先选择同步方式',
-  run_sync_check: '生成同步预览',
-  review_confirmation: '先处理需要确认的歌曲',
-  confirm_deletions: '查看可能删除的歌曲',
-  execute_additions: '可以先同步新增',
-  up_to_date: '当前已对齐',
-};
+// ---------------- Auth Session ----------------
+
+export async function fetchAuthSession(): Promise<AuthSessionState> {
+  const response = await fetch('/api/auth/session', { cache: 'no-store' });
+  const payload = await safeJson(response);
+  const data = unwrapData(payload);
+  return {
+    authRequired: Boolean(data.authRequired ?? payload.authRequired ?? (response.status === 401)),
+    authenticated: Boolean(data.authenticated ?? (response.ok && !data.authRequired)),
+    authEnabled: Boolean(data.authEnabled ?? data.authRequired ?? payload.authRequired),
+    message: stringValue(data.message || payload.message),
+  };
+}
+
+export async function loginWithAccessToken(token: string): Promise<AuthSessionState> {
+  const payload = await jsonRequest('/api/auth/session', 'POST', { token: token.trim() }, '访问口令验证失败');
+  const data = unwrapData(payload);
+  return {
+    authRequired: false,
+    authenticated: Boolean(data.authenticated ?? true),
+    authEnabled: Boolean(data.authEnabled ?? true),
+    message: stringValue(data.message || payload.message) || '已解锁工作台。',
+  };
+}
+
+export async function logoutAccessSession(): Promise<void> {
+  await fetch('/api/auth/session', { method: 'DELETE' }).catch(() => undefined);
+}
+
+// ---------------- App State & Progress ----------------
 
 export async function fetchAppState(): Promise<AppStateSummary> {
   const response = await fetch('/api/app/state', { cache: 'no-store' });
-  if (!response.ok) {
-    throw new Error(`Failed to load app state: ${response.status}`);
+  const payload = await safeJson(response);
+  if (response.status === 401 && (payload.authRequired || unwrapData(payload).authRequired)) {
+    throw new AuthRequiredError(stringValue(payload.message || payload.error) || '请输入访问口令解锁工作台');
   }
-  const payload = (await response.json()) as RawAppStateResponse;
-  return normalizeAppState(payload);
+  if (!response.ok || payload.ok === false) {
+    throw new Error(apiErrorMessage(payload, `读取服务状态失败（HTTP ${response.status}）`));
+  }
+  return normalizeAppState(unwrapData(payload));
 }
 
-export async function fetchAutoSyncState(): Promise<AutoSyncStateResult> {
-  const response = await fetch('/api/auto-sync', { cache: 'no-store' });
-  const payload = await readConnectionResponse(response, '读取自动同步状态失败');
-  return normalizeAutoSyncStateResult(isRecord(payload.data) ? payload.data : {});
+export async function fetchSyncProgress(): Promise<SyncProgressState> {
+  const response = await fetch('/api/sync/progress', { cache: 'no-store' });
+  if (!response.ok) {
+    return { active: false, title: '', phase: '', done: 0, total: 0 };
+  }
+  const payload = await safeJson(response);
+  const data = unwrapData(payload);
+  const raw = isRecord(data.progress) ? data.progress : data;
+  const active = Boolean(raw.active ?? raw.running);
+  const done = numberValue(raw.done ?? raw.completed ?? raw.currentStep);
+  const total = numberValue(raw.total ?? raw.totalSteps);
+  return {
+    active,
+    taskId: stringValue(raw.taskId || raw.id),
+    title: stringValue(raw.title || raw.task || raw.label) || (active ? '正在执行任务' : ''),
+    phase: translateCode(stringValue(raw.phase || raw.stage || raw.message)),
+    done,
+    total,
+    current: stringValue(raw.current || raw.currentTrack || raw.detail),
+    startedAt: stringValue(raw.startedAt),
+    updatedAt: stringValue(raw.updatedAt),
+    error: stringValue(raw.error),
+  };
 }
 
-export async function saveAutoSyncSettings(options: {
-  enabled: boolean;
-  intervalMinutes: number;
-  targets: PlatformKey[];
-  autoExecuteAdditions: boolean;
-}): Promise<AutoSyncStateResult> {
-  const payload = await connectionRequest('/api/auto-sync', {
-    ...options,
-    refreshApple: true,
-    refreshTargets: true,
-    requireBaseline: true,
-  });
-  return normalizeAutoSyncStateResult(isRecord(payload.data) ? payload.data : {});
+// ---------------- Apple Music Connections ----------------
+
+export async function saveAppleToken(token: string): Promise<AppleTokenResult> {
+  const payload = await jsonRequest('/api/apple/token', 'POST', { token: token.trim() }, '保存 Apple Token 失败');
+  const data = unwrapData(payload);
+  return {
+    message: stringValue(payload.message || data.message) || 'Apple Music Token 已保存并验证。',
+    configured: Boolean(data.configured ?? true),
+    verified: Boolean(data.verified ?? data.ok ?? true),
+    tracks: data.tracks !== undefined ? numberValue(data.tracks) : undefined,
+    expiresAt: stringValue(data.expiresAt),
+    source: stringValue(data.source),
+  };
 }
 
-export async function runAutoSync(options: {
-  executeAdditions?: boolean;
-} = {}): Promise<AutoSyncStateResult> {
-  const executeAdditions = Boolean(options.executeAdditions);
-  const payload = await connectionRequest('/api/auto-sync/run', {
-    dryRun: !executeAdditions,
-    executeAdditions,
-  });
-  return normalizeAutoSyncStateResult(isRecord(payload.data) ? payload.data : {});
+export async function clearAppleToken(): Promise<ConnectionActionResult> {
+  const response = await fetch('/api/apple/token', { method: 'DELETE' });
+  const payload = await readCheckedResponse(response, '清除 Apple Token 失败');
+  return { message: stringValue(payload.message || unwrapData(payload).message) || '已清除本地 Apple Token。' };
+}
+
+export async function refreshAppleLibrary(): Promise<ConnectionActionResult & { tracks?: number }> {
+  const payload = await jsonRequest('/api/apple/refresh', 'POST', {}, '刷新 Apple Music 红心失败');
+  const data = unwrapData(payload);
+  return {
+    message: stringValue(payload.message || data.message) || 'Apple Music 红心已刷新。',
+    tracks: data.tracks !== undefined ? numberValue(data.tracks) : undefined,
+  };
 }
 
 export async function importAppleLibrary(input: {
   content: string;
   filename: string;
 }): Promise<ConnectionActionResult> {
-  const payload = await connectionRequest('/api/apple', input);
-  return { message: stringValue(payload.message) || 'Apple Music 已导入。' };
+  const payload = await jsonRequest('/api/apple', 'POST', input, '导入 Apple Music 文件失败');
+  return { message: stringValue(payload.message || unwrapData(payload).message) || 'Apple Music 曲库已导入。' };
 }
 
 export async function startAppleConnection(): Promise<AppleConnectionResult> {
-  const payload = await connectionRequest('/api/apple/connect/start', {});
+  const payload = await jsonRequest('/api/apple/connect/start', 'POST', {}, '启动 Apple 浏览器连接失败');
   return normalizeAppleConnectionResult(payload);
 }
 
 export async function checkAppleConnection(): Promise<AppleConnectionResult> {
-  const payload = await connectionRequest('/api/apple/connect/check', {});
+  const payload = await jsonRequest('/api/apple/connect/check', 'POST', {}, '检查 Apple 连接状态失败');
   return normalizeAppleConnectionResult(payload);
 }
 
-export async function openAppleBrowser(url = ''): Promise<ConnectionActionResult> {
-  const payload = await connectionRequest('/api/apple/browser/open', { url });
-  return { message: stringValue(payload.message) || 'Apple Music 登录窗口已打开。' };
-}
-
-export async function captureAppleBrowser(): Promise<ConnectionActionResult> {
-  const payload = await connectionRequest('/api/apple/browser/capture', {});
-  return { message: stringValue(payload.message) || 'Apple Music 页面已读取。' };
-}
-
-export async function openQQBrowserLogin(): Promise<QQBrowserLoginResult> {
-  const payload = await connectionRequest('/api/qq/browser/open', {});
-  return { message: stringValue(payload.message) || 'QQ 音乐登录窗口已打开。' };
-}
+// ---------------- QQ Music Connections ----------------
 
 export async function startQQQrLogin(options: { force?: boolean } = {}): Promise<QQQrSession> {
-  const payload = await connectionRequest('/api/qq/qr/start', { force: Boolean(options.force) });
-  const qr = isRecord(payload.qr) ? payload.qr : {};
+  const payload = await jsonRequest('/api/qq/qr/start', 'POST', { force: Boolean(options.force) }, '生成 QQ 音乐二维码失败');
+  const data = unwrapData(payload);
+  const qr = isRecord(payload.qr) ? payload.qr : (isRecord(data.qr) ? data.qr : {});
   const images = isRecord(qr.images) ? qr.images : {};
-  const status = normalizeBrowserConnectionStatus(payload.status, payload.message);
+  const status = normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message);
   return {
     key: stringValue(qr.key),
     images: {
@@ -190,22 +201,29 @@ export async function startQQQrLogin(options: { force?: boolean } = {}): Promise
       wechat: imageDataValue(images.wechat),
     },
     expiresAt: stringValue(qr.expiresAt),
-    message: stringValue(payload.message) || status.message,
+    message: stringValue(payload.message || data.message) || status.message,
     status,
   };
 }
 
 export async function checkQQQrLogin(key: string): Promise<QQBrowserLoginResult> {
-  const payload = await connectionRequest('/api/qq/qr/check', { key });
+  const payload = await jsonRequest('/api/qq/qr/check', 'POST', { key }, '检查 QQ 扫码状态失败');
+  const data = unwrapData(payload);
   return {
-    message: stringValue(payload.message) || '正在等待 QQ 音乐登录。',
-    status: normalizeBrowserConnectionStatus(payload.status, payload.message),
+    message: stringValue(payload.message || data.message) || '正在等待 QQ 音乐扫码确认。',
+    status: normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message),
   };
 }
 
+export async function openQQBrowserLogin(): Promise<QQBrowserLoginResult> {
+  const payload = await jsonRequest('/api/qq/browser/open', 'POST', {}, '打开 QQ 登录窗口失败');
+  return { message: stringValue(payload.message || unwrapData(payload).message) || 'QQ 音乐登录窗口已打开。' };
+}
+
 export async function checkQQBrowserLogin(): Promise<QQBrowserLoginResult> {
-  const payload = await connectionRequest('/api/qq/browser/check', {});
-  const status = isRecord(payload.status) ? payload.status : {};
+  const payload = await jsonRequest('/api/qq/browser/check', 'POST', {}, '检查 QQ 登录状态失败');
+  const data = unwrapData(payload);
+  const status = isRecord(payload.status) ? payload.status : (isRecord(data.status) ? data.status : {});
   const credential = isRecord(payload.qqCookie) ? payload.qqCookie : null;
   return {
     message: stringValue(payload.message || status.message) || '正在等待 QQ 音乐登录。',
@@ -225,96 +243,85 @@ export async function checkQQBrowserLogin(): Promise<QQBrowserLoginResult> {
   };
 }
 
+export async function checkQQHealth(): Promise<QQHealthResult> {
+  const payload = await jsonRequest('/api/qq/check-health', 'POST', {}, '检测 QQ 音乐健康度失败');
+  const data = unwrapData(payload);
+  const ok = Boolean(data.ok ?? data.healthy ?? payload.ok);
+  return {
+    ok,
+    status: stringValue(data.status || (ok ? 'connected' : 'expired')),
+    checkedAt: stringValue(data.checkedAt || data.updatedAt),
+    accountLabel: stringValue(data.accountLabel || data.maskedUin || data.uin),
+    playlistName: stringValue(data.playlistName),
+    songCount: data.songCount !== undefined ? numberValue(data.songCount) : undefined,
+    writable: typeof data.writable === 'boolean' ? data.writable : ok,
+    message: stringValue(data.message || payload.message) || (ok ? 'QQ 音乐连接正常，读写就绪。' : 'QQ 音乐会话已失效，请重新扫码。'),
+  };
+}
+
 export async function fetchQQPlaylists(): Promise<QQPlaylistsResult> {
   const response = await fetch('/api/qq/playlists', { cache: 'no-store' });
-  const payload = await readConnectionResponse(response, '读取 QQ 音乐歌单失败');
+  const payload = await readCheckedResponse(response, '读取 QQ 音乐歌单失败');
+  const data = unwrapData(payload);
+  const list = Array.isArray(payload.playlists) ? payload.playlists : arrayValue(data.playlists);
   return {
-    message: stringValue(payload.message) || 'QQ 音乐歌单已读取。',
-    playlists: arrayValue(payload.playlists).filter(isRecord).map(normalizeQQPlaylist),
+    message: stringValue(payload.message || data.message) || 'QQ 音乐歌单已读取。',
+    playlists: list.filter(isRecord).map(normalizeQQPlaylist),
   };
 }
 
-export async function startNeteaseQrLogin(): Promise<NeteaseQrSession> {
-  const payload = await connectionRequest('/api/netease/qr/start', {});
-  const qr = isRecord(payload.qr) ? payload.qr : {};
-  const key = stringValue(qr.key);
-  const image = stringValue(qr.qrimg);
-  if (!key || !image) throw new Error('网易云二维码生成失败，请重试。');
-  return {
-    key,
-    image,
-    loginUrl: stringValue(qr.qrurl),
-    message: stringValue(payload.message) || '网易云二维码已生成。',
-  };
+export async function saveQQCookie(cookie: string): Promise<ConnectionActionResult> {
+  const payload = await jsonRequest('/api/cookies', 'POST', { qq: cookie.trim() }, '保存 QQ Cookie 失败');
+  return { message: stringValue(payload.message || unwrapData(payload).message) || 'QQ Cookie 已保存。' };
 }
 
-export async function checkNeteaseQrLogin(key: string): Promise<NeteaseQrStatus> {
-  const payload = await connectionRequest('/api/netease/qr/check', { key });
-  const status = isRecord(payload.status) ? payload.status : {};
-  return {
-    code: numberValue(status.code),
-    done: Boolean(status.done),
-    waiting: Boolean(status.waiting),
-    message: stringValue(status.message || payload.message) || '正在等待网易云扫码。',
-  };
+export async function refreshQQSnapshot(): Promise<ConnectionActionResult> {
+  const payload = await jsonRequest('/api/snapshot', 'POST', { qq: true, netease: false }, '刷新 QQ 曲库快照失败');
+  return { message: stringValue(payload.message || unwrapData(payload).message) || 'QQ 音乐曲库已刷新。' };
 }
 
-export async function refreshPlatformSnapshot(platform: 'qq' | 'netease'): Promise<ConnectionActionResult> {
-  const payload = await connectionRequest('/api/snapshot', {
-    qq: platform === 'qq',
-    netease: platform === 'netease',
-  });
-  return { message: stringValue(payload.message) || `${PLATFORM_LABELS[platform]} 快照已更新。` };
-}
+// ---------------- Sync Check & Review ----------------
 
 export async function runSyncCheck(options: {
-  mode: SyncModeId;
+  policy?: string;
   targets?: PlatformKey[];
-  platforms?: PlatformKey[];
-}): Promise<SyncCheckResult> {
-  const response = await fetch('/api/sync/check', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      mode: options.mode,
-      platforms: options.platforms || ['apple', 'qq', 'netease'],
-      targets: options.targets || ['qq', 'netease'],
-      deletionPolicy: 'ask',
-      threshold: 0.82,
-      reviewThreshold: 0.68,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to run sync check: ${response.status}`));
-  }
-  const data = payload.data || {};
+} = {}): Promise<SyncCheckResult> {
+  const targets = options.targets || DEFAULT_TARGETS;
+  const payload = await jsonRequest('/api/sync/check', 'POST', {
+    policy: options.policy || 'canonical_mirror',
+    mode: options.policy || 'canonical_mirror',
+    platforms: ['apple', ...targets],
+    targets,
+    deletionPolicy: 'ask',
+    threshold: 0.82,
+    reviewThreshold: 0.68,
+  }, '生成同步预览失败');
+  const data = unwrapData(payload);
   const buckets = bucketsFromCounts(data.counts);
   return {
     previewId: stringValue(data.previewId),
     generatedAt: stringValue(data.generatedAt),
-    mode: stringValue(data.mode || options.mode) as SyncModeId,
+    mode: 'canonical_mirror',
     buckets,
     nextAction: nextActionForBuckets(buckets),
   };
 }
 
 export async function fetchSyncPreview(options: {
-  bucket?: SyncPreviewDetails['bucket'];
+  previewId?: string;
+  bucket?: PreviewBucketId | 'all';
   limit?: number;
   cursor?: string | null;
 } = {}): Promise<SyncPreviewDetails> {
   const params = new URLSearchParams({
-    bucket: options.bucket || 'all',
+    bucket: options.bucket || 'needs_confirmation',
     limit: String(options.limit || 30),
   });
+  if (options.previewId) params.set('previewId', options.previewId);
   if (options.cursor) params.set('cursor', options.cursor);
   const response = await fetch(`/api/sync/preview?${params}`, { cache: 'no-store' });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to load sync preview: ${response.status}`));
-  }
-  return normalizePreviewDetails(payload.data || {}, options.bucket || 'all');
+  const payload = await readCheckedResponse(response, '读取同步预览失败');
+  return normalizePreviewDetails(unwrapData(payload), options.bucket || 'needs_confirmation');
 }
 
 export async function resolveSyncTrackMedia(input: {
@@ -324,12 +331,12 @@ export async function resolveSyncTrackMedia(input: {
   alternativeIndex?: number;
   alignWithSource?: boolean;
 }): Promise<TrackMediaResult> {
-  const payload = await connectionRequest('/api/sync/media', input);
-  const data = isRecord(payload.data) ? payload.data : {};
+  const payload = await jsonRequest('/api/sync/media', 'POST', input, '获取试听音频失败');
+  const data = unwrapData(payload);
   const media = isRecord(data.media) ? data.media : {};
   const alignment = isRecord(media.alignment) ? media.alignment : null;
   const track = normalizeTrackSummary(data.track);
-  if (!track) throw new Error('平台没有返回可识别的歌曲版本。');
+  if (!track) throw new Error('平台未返回可试听的歌曲信息。');
   return {
     previewId: stringValue(data.previewId),
     operationId: stringValue(data.operationId),
@@ -342,336 +349,202 @@ export async function resolveSyncTrackMedia(input: {
       artworkUrl: stringValue(media.artworkUrl),
       previewUrl: stringValue(media.previewUrl),
       playable: Boolean(media.playable),
-      reason: stringValue(media.reason),
+      reason: translateCode(stringValue(media.reason)),
       expiresAt: stringValue(media.expiresAt),
       maxPreviewSeconds: Math.min(30, Math.max(1, numberValue(media.maxPreviewSeconds) || 30)),
-      alignment: alignment ? {
-        status: stringValue(alignment.status) as 'aligned' | 'not_aligned' | 'unavailable',
-        method: stringValue(alignment.method),
-        confidence: alignment.confidence === null || alignment.confidence === undefined
-          ? null
-          : numberValue(alignment.confidence),
-        offsetFromSourceSeconds: numberValue(alignment.offsetFromSourceSeconds),
-        sourceStartSeconds: Math.max(0, numberValue(alignment.sourceStartSeconds)),
-        targetStartSeconds: Math.max(0, numberValue(alignment.targetStartSeconds)),
-        overlapSeconds: Math.max(0, numberValue(alignment.overlapSeconds)),
-        maxPreviewSeconds: Math.min(30, Math.max(1, numberValue(alignment.maxPreviewSeconds) || 30)),
-        reason: stringValue(alignment.reason),
-      } : null,
+      alignment: alignment
+        ? {
+          status: stringValue(alignment.status) as 'aligned' | 'not_aligned' | 'unavailable',
+          method: stringValue(alignment.method),
+          confidence: alignment.confidence === null || alignment.confidence === undefined
+            ? null
+            : numberValue(alignment.confidence),
+          offsetFromSourceSeconds: numberValue(alignment.offsetFromSourceSeconds),
+          sourceStartSeconds: Math.max(0, numberValue(alignment.sourceStartSeconds)),
+          targetStartSeconds: Math.max(0, numberValue(alignment.targetStartSeconds)),
+          overlapSeconds: Math.max(0, numberValue(alignment.overlapSeconds)),
+          maxPreviewSeconds: Math.min(30, Math.max(1, numberValue(alignment.maxPreviewSeconds) || 30)),
+          reason: translateCode(stringValue(alignment.reason)),
+        }
+        : null,
     },
   };
 }
 
 export async function resolveAdditions(options: {
-  bucket?: SyncPreviewDetails['bucket'];
+  bucket?: PreviewBucketId | 'all';
   operationIds?: string[];
   targets?: PlatformKey[];
   resolveLimit?: number;
   searchLimit?: number;
+  previewLimit?: number;
   refresh?: boolean;
 } = {}): Promise<ResolveAdditionsResult> {
-  const response = await fetch('/api/sync/resolve-additions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      operationIds: options.operationIds,
-      bucket: options.bucket || 'will_add',
-      resolveLimit: options.resolveLimit || 50,
-      searchLimit: options.searchLimit || 12,
-      refresh: options.refresh === true,
-      previewLimit: 30,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to resolve additions: ${response.status}`));
-  }
-  const data = payload.data || {};
+  const payload = await jsonRequest('/api/sync/resolve-additions', 'POST', {
+    targets: options.targets || DEFAULT_TARGETS,
+    operationIds: options.operationIds,
+    bucket: options.bucket || 'needs_confirmation',
+    resolveLimit: options.resolveLimit || 50,
+    searchLimit: options.searchLimit || 12,
+    refresh: options.refresh === true,
+    previewLimit: options.previewLimit || 30,
+  }, '查找 QQ 音乐候选失败');
+  const data = unwrapData(payload);
   return {
-    preview: normalizePreviewDetails(data, options.bucket || 'will_add'),
+    preview: normalizePreviewDetails(data, options.bucket || 'needs_confirmation'),
     addResolution: normalizeAddResolution(data.addResolution),
   };
 }
 
-export async function reviewAdditionCandidates(options: {
-  operationIds?: string[];
-  targets?: PlatformKey[];
-  limit?: number;
-  bucket?: PreviewBucketId | 'all';
-  refresh?: boolean;
-} = {}): Promise<ReviewAdditionsResult> {
-  const response = await fetch('/api/ai/additions/review', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      consent: true,
-      operationIds: options.operationIds,
-      targets: options.targets || ['qq', 'netease'],
-      limit: options.limit || 12,
-      bucket: options.bucket || 'needs_confirmation',
-      previewLimit: 30,
-      refresh: Boolean(options.refresh),
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to review addition candidates: ${response.status}`));
-  }
-  const data = payload.data || {};
-  const summary = isRecord(data.summary) ? data.summary : {};
-  return {
-    batchId: stringValue(data.batchId),
-    model: stringValue(data.model),
-    changed: numberValue(data.changed),
-    summary: {
-      total: numberValue(summary.total),
-      add: numberValue(summary.add),
-      skip: numberValue(summary.skip),
-      needsHuman: numberValue(summary.needsHuman),
-      guarded: numberValue(summary.guarded),
-    },
-    preview: normalizePreviewDetails(data, stringValue(options.bucket || 'needs_confirmation') as PreviewBucketId | 'all'),
-  };
-}
-
-export async function reviewIdentityCandidates(options: {
-  operationIds?: string[];
-  targets?: PlatformKey[];
-  limit?: number;
-  bucket?: PreviewBucketId | 'all';
-  refresh?: boolean;
-} = {}): Promise<ReviewIdentityResult> {
-  const response = await fetch('/api/ai/identity/review', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      consent: true,
-      operationIds: options.operationIds,
-      targets: options.targets || ['qq', 'netease'],
-      limit: options.limit || 12,
-      bucket: options.bucket || 'needs_confirmation',
-      previewLimit: 30,
-      refresh: Boolean(options.refresh),
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to review identity conflicts: ${response.status}`));
-  }
-  const data = payload.data || {};
-  const summary = isRecord(data.summary) ? data.summary : {};
-  return {
-    batchId: stringValue(data.batchId),
-    model: stringValue(data.model),
-    changed: numberValue(data.changed),
-    summary: {
-      total: numberValue(summary.total),
-      keep: numberValue(summary.keep),
-      separate: numberValue(summary.separate),
-      needsHuman: numberValue(summary.needsHuman),
-      guarded: numberValue(summary.guarded),
-    },
-    preview: normalizePreviewDetails(data, stringValue(options.bucket || 'needs_confirmation') as PreviewBucketId | 'all'),
-  };
-}
-
-export async function applyIdentityDecision(options: {
-  operationId: string;
-  action: IdentityDecisionAction;
-  bucket?: PreviewBucketId | 'all';
-  note?: string;
-}): Promise<IdentityDecisionResult> {
-  const response = await fetch('/api/sync/identity-decision', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      ...options,
-      previewLimit: 30,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to update identity decision: ${response.status}`));
-  }
-  const data = payload.data || {};
-  return {
-    previewId: stringValue(data.previewId),
-    action: stringValue(data.action),
-    decisionKey: stringValue(data.decisionKey),
-    resolutionOperationIds: arrayValue(data.resolutionOperationIds).map(stringValue).filter(Boolean),
-    updateMode: stringValue(data.updateMode),
-    preview: normalizePreviewDetails(data, options.bucket || 'needs_confirmation'),
-  };
-}
-
 export async function applyAdditionDecision(options: {
+  previewId?: string;
   operationId: string;
   action: AdditionDecisionAction;
   alternativeIndex?: number;
 }): Promise<AdditionDecisionResult> {
-  const response = await fetch('/api/sync/addition-decision', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(options),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to update add candidate: ${response.status}`));
-  }
-  return normalizeAdditionDecisionResult(payload.data || {});
+  const payload = await jsonRequest('/api/sync/addition-decision', 'POST', options, '保存决策失败');
+  const data = unwrapData(payload);
+  return {
+    previewId: stringValue(data.previewId),
+    generatedAt: stringValue(data.generatedAt),
+    buckets: bucketsFromCounts(data.counts),
+    requested: numberValue(data.requested),
+    changed: numberValue(data.changed),
+  };
 }
 
 export async function applyAdditionDecisionBatch(options: {
+  previewId?: string;
   operationIds: string[];
   action: Exclude<AdditionDecisionAction, 'select_alternative'>;
 }): Promise<AdditionDecisionResult> {
-  const response = await fetch('/api/sync/addition-decisions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(options),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to update add candidates: ${response.status}`));
-  }
-  return normalizeAdditionDecisionResult(payload.data || {});
+  const payload = await jsonRequest('/api/sync/addition-decisions', 'POST', options, '批量保存决策失败');
+  const data = unwrapData(payload);
+  return {
+    previewId: stringValue(data.previewId),
+    generatedAt: stringValue(data.generatedAt),
+    buckets: bucketsFromCounts(data.counts),
+    requested: numberValue(data.requested),
+    changed: numberValue(data.changed),
+  };
+}
+
+export async function applyIdentityDecision(options: {
+  previewId?: string;
+  operationId: string;
+  action: IdentityDecisionAction;
+  bucket?: PreviewBucketId | 'all';
+  previewLimit?: number;
+  note?: string;
+}): Promise<IdentityDecisionResult> {
+  const payload = await jsonRequest('/api/sync/identity-decision', 'POST', {
+    previewId: options.previewId,
+    operationId: options.operationId,
+    action: options.action,
+    bucket: options.bucket || 'needs_confirmation',
+    previewLimit: options.previewLimit || 30,
+    note: options.note,
+  }, '保存版本判断失败');
+  const data = unwrapData(payload);
+  return {
+    previewId: stringValue(data.previewId),
+    action: stringValue(data.action),
+    resolutionOperationIds: arrayValue(data.resolutionOperationIds).map(stringValue).filter(Boolean),
+    preview: normalizePreviewDetails(data, options.bucket || 'needs_confirmation'),
+  };
 }
 
 export async function applyTombstoneDecision(options: {
+  previewId?: string;
   tombstoneKey: string;
   operationId?: string;
   action: TombstoneAction;
-  platform?: PlatformKey | string;
-  confirmText?: string;
-}): Promise<TombstoneDecisionResult> {
-  const response = await fetch('/api/sync/tombstones', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      tombstoneKey: options.tombstoneKey,
-      operationId: options.operationId,
-      action: options.action,
-      platform: options.platform,
-      confirmText: options.confirmText,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to update deletion decision: ${response.status}`));
-  }
-  return normalizeTombstoneDecisionResult(payload.data || {});
-}
-
-export async function applyTombstoneDecisionBatch(options: {
-  action: Exclude<TombstoneAction, 'confirm_global_delete'>;
-  items: Array<{
-    tombstoneKey: string;
-    operationId?: string;
-    platform?: PlatformKey | string;
-  }>;
-}): Promise<TombstoneDecisionResult> {
-  const response = await fetch('/api/sync/tombstones', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      action: options.action,
-      items: options.items,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to update deletion decisions: ${response.status}`));
-  }
-  return normalizeTombstoneDecisionResult(payload.data || {});
+  platform?: string;
+}): Promise<ConnectionActionResult> {
+  const payload = await jsonRequest('/api/sync/tombstones', 'POST', {
+    previewId: options.previewId || undefined,
+    tombstoneKey: options.tombstoneKey,
+    operationId: options.operationId,
+    action: options.action,
+    platform: options.platform || 'qq',
+  }, '处理取消红心信号失败');
+  return { message: stringValue(payload.message) || '已更新取消红心处理状态。' };
 }
 
 export async function executeAdditions(options: {
   targets?: PlatformKey[];
   dryRun: boolean;
 }): Promise<SyncExecutionResult> {
-  const response = await fetch('/api/sync/execute-additions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      dryRun: options.dryRun,
-      force: false,
-      refreshAfterWrite: options.dryRun ? false : true,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to execute additions: ${response.status}`));
-  }
-  return normalizeSyncExecution(payload.data || {});
+  const payload = await jsonRequest('/api/sync/execute-additions', 'POST', {
+    targets: options.targets || DEFAULT_TARGETS,
+    dryRun: options.dryRun,
+    force: false,
+    refreshAfterWrite: !options.dryRun,
+  }, options.dryRun ? '模拟新增检查失败' : '同步新增到 QQ 音乐失败');
+  return normalizeSyncExecution(unwrapData(payload), options.dryRun);
 }
 
 export async function confirmDeletions(options: {
+  previewId: string;
   targets?: PlatformKey[];
-  confirmText: string;
+  operationIds: string[];
+  confirmed: boolean;
 }): Promise<DeleteConfirmationResult> {
-  const response = await fetch('/api/sync/confirm-deletions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      confirmText: options.confirmText,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to confirm deletions: ${response.status}`));
-  }
-  return normalizeDeleteConfirmation(payload.data || {});
+  const payload = await jsonRequest('/api/sync/confirm-deletions', 'POST', {
+    previewId: options.previewId,
+    targets: options.targets || DEFAULT_TARGETS,
+    operationIds: options.operationIds,
+    confirmed: options.confirmed,
+  }, '确认移除项失败');
+  const data = unwrapData(payload);
+  return {
+    confirmationId: stringValue(data.confirmationId),
+    confirmed: numberValue(data.confirmed ?? options.operationIds.length),
+    operationIds: arrayValue(data.operationIds).map(stringValue).filter(Boolean),
+  };
 }
 
 export async function executeDeletions(options: {
+  confirmationId?: string;
+  previewId: string;
   targets?: PlatformKey[];
-} = {}): Promise<SyncExecutionResult> {
-  const response = await fetch('/api/sync/execute-deletions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      dryRun: false,
-      force: false,
-      refreshAfterWrite: true,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to execute deletions: ${response.status}`));
-  }
-  return normalizeSyncExecution(payload.data || {});
+  operationIds: string[];
+  dryRun?: boolean;
+}): Promise<SyncExecutionResult> {
+  const payload = await jsonRequest('/api/sync/execute-deletions', 'POST', {
+    confirmationId: options.confirmationId,
+    previewId: options.previewId,
+    targets: options.targets || DEFAULT_TARGETS,
+    operationIds: options.operationIds,
+    dryRun: Boolean(options.dryRun),
+    force: false,
+    refreshAfterWrite: !options.dryRun,
+  }, '执行移除失败');
+  return normalizeSyncExecution(unwrapData(payload), Boolean(options.dryRun));
 }
+
+// ---------------- Backups ----------------
 
 export async function fetchSyncBackups(): Promise<SyncBackupStateResult> {
   const response = await fetch('/api/sync/backups', { cache: 'no-store' });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to load sync backups: ${response.status}`));
-  }
-  return normalizeSyncBackupState(payload.data || {});
+  const payload = await readCheckedResponse(response, '读取恢复点列表失败');
+  const data = unwrapData(payload);
+  return {
+    version: numberValue(data.version),
+    updatedAt: stringValue(data.updatedAt),
+    backups: arrayValue(data.backups).map(normalizeSyncBackup),
+  };
 }
 
 export async function createSyncBackup(options: {
   targets?: PlatformKey[];
 } = {}): Promise<SyncBackupCreateResult> {
-  const response = await fetch('/api/sync/backups', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      refresh: true,
-      reason: 'manual',
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to create sync backup: ${response.status}`));
-  }
-  const data = isRecord(payload.data) ? payload.data : {};
+  const payload = await jsonRequest('/api/sync/backups', 'POST', {
+    targets: options.targets || DEFAULT_TARGETS,
+    refresh: true,
+    reason: 'manual',
+  }, '创建恢复点失败');
+  const data = unwrapData(payload);
   return {
     backup: normalizeSyncBackup(data.backup),
     updatedAt: stringValue(data.updatedAt),
@@ -685,267 +558,851 @@ export async function restoreSyncBackup(options: {
   dryRun: boolean;
   confirmText?: string;
 }): Promise<SyncBackupRestoreResult> {
-  const response = await fetch('/api/sync/backups/restore', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      backupId: options.backupId,
-      targets: options.targets,
-      dryRun: options.dryRun,
-      confirmText: options.confirmText || '',
-      refresh: true,
-      force: false,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to restore sync backup: ${response.status}`));
-  }
-  return normalizeSyncBackupRestore(payload.data || {});
-}
-
-export async function checkConvergence(options: {
-  targets?: PlatformKey[];
-} = {}): Promise<SyncConvergenceResult> {
-  const response = await fetch('/api/sync/convergence', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: options.targets || ['qq', 'netease'],
-      refreshTarget: true,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to check convergence: ${response.status}`));
-  }
-  return normalizeConvergenceResult(payload.data || {});
-}
-
-export async function saveBaseline(options: {
-  mode: SyncModeId;
-  previewId?: string;
-  targets?: PlatformKey[];
-}): Promise<BaselineSaveResult> {
-  const targets = options.targets || ['qq', 'netease'];
-  const response = await fetch('/api/sync/baseline/save', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      platforms: ['apple', ...targets],
-      targets,
-      policy: options.mode,
-      source: 'react-ui',
-      requireConverged: true,
-      previewId: options.previewId || '',
-      activateManaged: options.mode === 'canonical_mirror' || options.mode === 'managed_bidirectional',
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to save baseline: ${response.status}`));
-  }
-  return normalizeBaselineSave(payload.data || {});
-}
-
-export async function fetchAiProviderState(): Promise<AiProviderSummary> {
-  const response = await fetch('/api/ai/provider', { cache: 'no-store' });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to load AI provider state: ${response.status}`));
-  }
-  return normalizeAiProvider(payload.data || {});
-}
-
-export async function testAiProviderConnection(options: {
-  consent: boolean;
-}): Promise<AiProviderTestResult> {
-  const response = await fetch('/api/ai/provider/test', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ consent: options.consent }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to test AI provider: ${response.status}`));
-  }
-  return normalizeAiProviderTest(payload.data || {});
-}
-
-export async function fetchLiveValidationState(): Promise<LiveValidationSummary> {
-  const response = await fetch('/api/validation/live', { cache: 'no-store' });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to load live validation: ${response.status}`));
-  }
-  return normalizeLiveValidation(payload.data || {});
-}
-
-export async function runLiveValidation(options: {
-  target: Exclude<PlatformKey, 'apple'>;
-  query: string;
-  confirm: string;
-  playlistId?: string;
-  playlistName?: string;
-}): Promise<LiveValidationRunResult> {
-  const response = await fetch('/api/validation/live/run', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      target: options.target,
-      query: options.query,
-      confirm: options.confirm,
-      playlistId: options.playlistId,
-      playlistName: options.playlistName,
-      writeReport: true,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to run live validation: ${response.status}`));
-  }
-  return normalizeLiveValidationRun(payload.data || {});
-}
-
-export async function generateMusicProfile(options: {
-  useModel?: boolean;
-  consent?: boolean;
-} = {}): Promise<MusicProfileResult> {
-  const response = await fetch('/api/ai/profile', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      refresh: true,
-      useModel: Boolean(options.useModel),
-      consent: Boolean(options.consent),
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to generate music profile: ${response.status}`));
-  }
-  return normalizeMusicProfile(payload.data || {});
-}
-
-export async function findSimilarTracks(options: {
-  seed: {
-    title?: string;
-    artist?: string;
+  const payload = await jsonRequest('/api/sync/backups/restore', 'POST', {
+    backupId: options.backupId,
+    targets: options.targets || DEFAULT_TARGETS,
+    dryRun: options.dryRun,
+    confirmText: options.confirmText || '',
+    refresh: true,
+    force: false,
+  }, options.dryRun ? '检查恢复差异失败' : '恢复歌曲失败');
+  const data = unwrapData(payload);
+  const plan = isRecord(data.plan) ? data.plan : {};
+  return {
+    dryRun: Boolean(data.dryRun),
+    backup: normalizeSyncBackup(data.backup),
+    confirmationText: stringValue(data.confirmationText),
+    plan: {
+      targetCount: numberValue(plan.targetCount),
+      backupTracks: numberValue(plan.backupTracks),
+      missing: numberValue(plan.missing),
+      unrestorable: numberValue(plan.unrestorable),
+    },
+    message: stringValue(data.message || payload.message),
   };
+}
+
+// ---------------- Auto Sync ----------------
+
+export async function fetchAutoSyncState(): Promise<AutoSyncStateResult> {
+  const response = await fetch('/api/auto-sync', { cache: 'no-store' });
+  const payload = await readCheckedResponse(response, '读取自动同步设置失败');
+  return normalizeAutoSyncStateResult(unwrapData(payload));
+}
+
+export async function saveAutoSyncSettings(options: {
+  enabled: boolean;
+  intervalMinutes: number;
+  targets?: PlatformKey[];
+  autoExecuteAdditions: boolean;
+  preferHighQuality: boolean;
+  aiAutoResolveEnabled: boolean;
+  aiAutoResolveConsent: boolean;
+  aiAutoResolveMinConfidence: number;
+}): Promise<AutoSyncStateResult> {
+  const payload = await jsonRequest('/api/auto-sync', 'POST', {
+    enabled: options.enabled,
+    intervalMinutes: options.intervalMinutes,
+    targets: options.targets || DEFAULT_TARGETS,
+    autoExecuteAdditions: options.autoExecuteAdditions,
+    preferHighQuality: options.preferHighQuality,
+    aiAutoResolveEnabled: options.aiAutoResolveEnabled,
+    aiAutoResolveConsent: options.aiAutoResolveConsent,
+    aiAutoResolveMinConfidence: options.aiAutoResolveMinConfidence,
+    refreshApple: true,
+    refreshTargets: true,
+  }, '保存自动同步设置失败');
+  return normalizeAutoSyncStateResult(unwrapData(payload));
+}
+
+export async function runAutoSync(options: {
+  dryRun?: boolean;
+} = {}): Promise<AutoSyncStateResult> {
+  const dryRun = Boolean(options.dryRun);
+  const payload = await jsonRequest('/api/auto-sync/run', 'POST', {
+    dryRun,
+    executeAdditions: !dryRun,
+  }, dryRun ? '模拟检查失败' : '立即同步失败');
+  const result = normalizeAutoSyncStateResult(unwrapData(payload));
+  return {
+    ...result,
+    message: stringValue(payload.message) || result.run?.message || (dryRun ? '模拟检查已完成。' : '同步已完成。'),
+  };
+}
+
+// ---------------- Quality Audit ----------------
+
+export async function fetchQualityAudit(): Promise<QualityAuditResult> {
+  const response = await fetch('/api/quality/audit', { cache: 'no-store' });
+  const payload = await readCheckedResponse(response, '读取车机音质体检失败');
+  return normalizeQualityAudit(unwrapData(payload));
+}
+
+export async function scanQualityUpgrades(limit = 20): Promise<QualityScanResult> {
+  const payload = await jsonRequest('/api/quality/scan-upgrades', 'POST', { limit }, '扫描更高音质版本失败');
+  const data = unwrapData(payload);
+  const auditRaw = isRecord(data.audit) ? data.audit : data;
+  return {
+    scanned: numberValue(data.scanned ?? data.checked ?? limit),
+    upgradesFound: numberValue(data.upgradesFound ?? data.found),
+    audit: normalizeQualityAudit(auditRaw),
+    message: stringValue(payload.message || data.message),
+  };
+}
+
+// ---------------- Bark Notifications ----------------
+
+export async function fetchBarkSettings(): Promise<BarkSettings> {
+  const response = await fetch('/api/notify/bark', { cache: 'no-store' });
+  const payload = await readCheckedResponse(response, '读取 Bark 设置失败');
+  return normalizeBarkSettings(unwrapData(payload));
+}
+
+export async function saveBarkSettings(input: {
+  enabled: boolean;
+  url?: string;
+  clearUrl?: boolean;
+  events: BarkSettings['events'];
+}): Promise<BarkSettings & { message: string }> {
+  const body: Record<string, unknown> = {
+    enabled: input.enabled,
+    events: input.events,
+  };
+  if (input.clearUrl) body.clearUrl = true;
+  else if (typeof input.url === 'string' && input.url.trim()) body.url = input.url.trim();
+  const payload = await jsonRequest('/api/notify/bark', 'POST', body, '保存 Bark 设置失败');
+  const settings = normalizeBarkSettings(unwrapData(payload));
+  return {
+    ...settings,
+    message: stringValue(payload.message || unwrapData(payload).message) || 'Bark 通知设置已保存。',
+  };
+}
+
+export async function testBarkNotification(): Promise<BarkTestResult> {
+  const payload = await jsonRequest('/api/notify/bark/test', 'POST', {}, '发送 Bark 测试推送失败');
+  const data = unwrapData(payload);
+  return {
+    ok: Boolean(data.ok ?? payload.ok ?? true),
+    message: stringValue(data.message || payload.message) || '测试推送已发送，请留意手机通知。',
+    sentAt: stringValue(data.sentAt),
+  };
+}
+
+// ---------------- AI Provider & Review ----------------
+
+export async function fetchAiProviderConfig(): Promise<AiProviderConfig> {
+  const response = await fetch('/api/ai/provider', { cache: 'no-store' });
+  const payload = await readCheckedResponse(response, '读取 AI 模型配置失败');
+  return normalizeAiProviderConfig(unwrapData(payload));
+}
+
+export async function saveAiProviderConfig(input: {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  batchSize: number;
+  thinking: boolean;
+}): Promise<AiProviderConfig & { message: string }> {
+  const body: Record<string, unknown> = {
+    provider: input.provider,
+    baseUrl: input.baseUrl.trim(),
+    model: input.model.trim(),
+    batchSize: Math.max(1, Math.min(50, Number(input.batchSize) || 12)),
+    thinking: Boolean(input.thinking),
+  };
+  if (input.clearApiKey) body.clearApiKey = true;
+  else if (input.apiKey && input.apiKey.trim()) body.apiKey = input.apiKey.trim();
+  const payload = await jsonRequest('/api/ai/provider', 'POST', body, '保存 AI 模型配置失败');
+  const config = normalizeAiProviderConfig(unwrapData(payload));
+  return {
+    ...config,
+    message: stringValue(payload.message || unwrapData(payload).message) || 'AI 模型配置已保存。',
+  };
+}
+
+export async function testAiProviderConnection(): Promise<AiProviderTestResult> {
+  const payload = await jsonRequest('/api/ai/provider/test', 'POST', { consent: true }, '测试 AI 模型连通性失败');
+  const data = unwrapData(payload);
+  return {
+    ok: Boolean(data.ok ?? payload.ok ?? true),
+    checkedAt: stringValue(data.checkedAt),
+    model: stringValue(data.model),
+    message: stringValue(data.message || payload.message) || '模型连通性测试通过。',
+    latencyMs: data.latencyMs !== undefined ? numberValue(data.latencyMs) : undefined,
+  };
+}
+
+export async function reviewAdditionCandidates(options: {
+  operationIds?: string[];
   limit?: number;
-}): Promise<SimilarTracksResult> {
-  const response = await fetch('/api/ai/similar', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      seed: options.seed,
-      limit: options.limit || 8,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to find similar tracks: ${response.status}`));
-  }
-  return normalizeSimilarTracks(payload.data || {});
+  bucket?: PreviewBucketId | 'all';
+  previewLimit?: number;
+} = {}): Promise<ReviewAdditionsResult> {
+  const payload = await jsonRequest('/api/ai/additions/review', 'POST', {
+    consent: true,
+    operationIds: options.operationIds,
+    targets: DEFAULT_TARGETS,
+    limit: options.limit || 20,
+    bucket: options.bucket || 'needs_confirmation',
+    previewLimit: options.previewLimit || 30,
+  }, 'AI 复核失败');
+  const data = unwrapData(payload);
+  const summary = isRecord(data.summary) ? data.summary : {};
+  return {
+    batchId: stringValue(data.batchId),
+    model: stringValue(data.model),
+    changed: numberValue(data.changed),
+    summary: {
+      total: numberValue(summary.total),
+      add: numberValue(summary.add),
+      skip: numberValue(summary.skip),
+      needsHuman: numberValue(summary.needsHuman),
+      guarded: numberValue(summary.guarded),
+    },
+    preview: normalizePreviewDetails(data, options.bucket || 'needs_confirmation'),
+  };
 }
 
-export async function generateRecommendations(options: {
-  useModel?: boolean;
-  consent?: boolean;
-  limit?: number;
-  saveShortlist?: boolean;
-  shortlistName?: string;
-} = {}): Promise<RecommendationResult> {
-  const response = await fetch('/api/ai/recommend', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      limit: options.limit || 8,
-      saveShortlist: Boolean(options.saveShortlist),
-      shortlistName: options.shortlistName,
-      useModel: Boolean(options.useModel),
-      consent: Boolean(options.consent),
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to generate recommendations: ${response.status}`));
-  }
-  return normalizeRecommendations(payload.data || {});
+export async function explainTrackMatch(input: {
+  previewId: string;
+  operationId: string;
+}): Promise<AiExplainResult> {
+  const payload = await jsonRequest('/api/ai/explain', 'POST', {
+    previewId: input.previewId,
+    operationId: input.operationId,
+    consent: true,
+  }, '获取 AI 解释失败');
+  const data = unwrapData(payload);
+  return {
+    explanation: stringValue(data.explanation || data.reason || data.message || data.summary) || '模型未返回详细说明。',
+    model: stringValue(data.model),
+    confidence: data.confidence === null || data.confidence === undefined ? null : numberValue(data.confidence),
+    recommendation: translateCode(stringValue(data.recommendation || data.recommendedAction)),
+    evidence: arrayValue(data.evidence).map(stringValue).filter(Boolean).map(translateCode),
+  };
 }
 
-export async function fetchAgentSessions(options: {
-  limit?: number;
-  traceLimit?: number;
-} = {}): Promise<AgentSessionsResult> {
-  const params = new URLSearchParams({
-    limit: String(options.limit || 3),
-    traceLimit: String(options.traceLimit || 5),
-  });
-  const response = await fetch(`/api/agent/sessions?${params}`, { cache: 'no-store' });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to load Agent audit: ${response.status}`));
+// ---------------- Updates Check ----------------
+
+export async function checkLatestRelease(currentVersion: string): Promise<ReleaseCheckResult> {
+  try {
+    const response = await fetch('https://api.github.com/repos/HomoLand/music-likes-sync/releases/latest', {
+      cache: 'no-store',
+      headers: { accept: 'application/vnd.github+json' },
+    });
+    if (!response.ok) {
+      return {
+        currentVersion,
+        hasUpdate: false,
+        checkedAt: new Date().toISOString(),
+        message: response.status === 404 ? '当前仓库暂无公开发布版本。' : `检查更新暂不可用（HTTP ${response.status}）。`,
+      };
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    const tag = stringValue(data.tag_name).replace(/^v/i, '');
+    const hasUpdate = Boolean(tag && tag !== currentVersion);
+    return {
+      currentVersion,
+      latestVersion: tag || currentVersion,
+      hasUpdate,
+      releaseUrl: stringValue(data.html_url),
+      checkedAt: new Date().toISOString(),
+      message: hasUpdate ? `发现新版本 v${tag}。` : `当前已是最新版本 v${currentVersion}。`,
+    };
+  } catch {
+    return {
+      currentVersion,
+      hasUpdate: false,
+      checkedAt: new Date().toISOString(),
+      message: '无法连接 GitHub Releases，请稍后重试。',
+    };
   }
-  return normalizeAgentSessions(payload.data || {});
 }
 
-export async function runAgentChat(options: {
-  message: string;
-}): Promise<AgentChatResult> {
-  const response = await fetch('/api/agent/chat', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      message: options.message,
-      arguments: { limit: 5 },
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to run Agent chat: ${response.status}`));
-  }
-  return normalizeAgentChat(payload.data || {});
-}
+// ---------------- HTTP Helpers ----------------
 
-export async function saveAgentTraceFeedback(options: {
-  sessionId: string;
-  traceId: string;
-  label: AgentFeedbackLabel;
-}): Promise<AgentTraceFeedbackResult> {
-  const response = await fetch('/api/agent/trace-feedback', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      sessionId: options.sessionId,
-      traceId: options.traceId,
-      label: options.label,
-      limit: 3,
-      traceLimit: 5,
-    }),
-  });
-  const payload = (await response.json()) as RawApiResponse;
-  if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, `Failed to save Agent feedback: ${response.status}`));
-  }
-  return normalizeAgentFeedback(payload.data || {});
-}
-
-async function connectionRequest(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function jsonRequest(
+  path: string,
+  method: 'POST' | 'PUT' | 'DELETE',
+  body: Record<string, unknown>,
+  fallbackError: string,
+): Promise<Record<string, unknown>> {
   const response = await fetch(path, {
-    method: 'POST',
+    method,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return readConnectionResponse(response, `连接操作失败：${response.status}`);
+  return readCheckedResponse(response, fallbackError);
 }
 
-async function readConnectionResponse(response: Response, fallback: string): Promise<Record<string, unknown>> {
-  const payload = (await response.json()) as RawApiResponse & Record<string, unknown>;
+async function readCheckedResponse(response: Response, fallback: string): Promise<Record<string, unknown>> {
+  const payload = await safeJson(response);
+  if (response.status === 401 && (payload.authRequired || unwrapData(payload).authRequired)) {
+    throw new AuthRequiredError(stringValue(payload.message || payload.error) || '访问已过期，请重新输入口令。');
+  }
   if (!response.ok || payload.ok === false) {
     throw new Error(apiErrorMessage(payload, fallback));
   }
   return payload;
+}
+
+async function safeJson(response: Response): Promise<Record<string, unknown>> {
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return { message: text.slice(0, 200) };
+  }
+}
+
+function unwrapData(payload: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(payload.data) ? payload.data : payload;
+}
+
+function apiErrorMessage(payload: Record<string, unknown>, fallback: string): string {
+  const raw = stringValue(payload.message || payload.error);
+  return raw ? translateCode(raw) : fallback;
+}
+
+// ---------------- Normalizers ----------------
+
+function normalizeAppState(data: Record<string, unknown>): AppStateSummary {
+  const latestPreview = isRecord(data.latestPreview) ? data.latestPreview : (isRecord(data.preview) ? data.preview : {});
+  const buckets = bucketsFromCounts(latestPreview.counts ?? latestPreview.buckets ?? data.counts);
+  const platforms = normalizePlatforms(data.platforms);
+  const autoSync = normalizeAutoSyncSummary(isRecord(data.autoSync) ? data.autoSync : {});
+  const rawActivity = arrayValue(data.recentActivity ?? data.activity).filter(isRecord);
+  const recentActivity = rawActivity.map(normalizeActivityEntry).filter((item) => item.timestamp || item.title);
+  const rawRun = isRecord(data.lastSyncRun) ? data.lastSyncRun : null;
+  const aiObj = isRecord(data.ai) ? data.ai : (isRecord(data.aiProvider) ? data.aiProvider : {});
+  const barkObj = isRecord(data.bark) ? data.bark : (isRecord(data.notifications) ? data.notifications : {});
+  const authObj = isRecord(data.accessControl) ? data.accessControl : (isRecord(data.auth) ? data.auth : {});
+  const baselineObj = isRecord(data.baseline) ? data.baseline : {};
+  const nextActionCode = isRecord(data.nextAction)
+    ? stringValue(data.nextAction.code || data.nextAction.label)
+    : stringValue(data.nextAction);
+
+  return {
+    platforms,
+    currentMode: 'canonical_mirror',
+    preview: {
+      previewId: stringValue(latestPreview.previewId),
+      generatedAt: stringValue(latestPreview.generatedAt),
+      buckets,
+      nextAction: nextActionForBuckets(buckets, nextActionCode),
+    },
+    autoSync,
+    recentActivity,
+    aiConfigured: Boolean(data.aiConfigured ?? aiObj.configured ?? aiObj.hasApiKey),
+    barkConfigured: Boolean(data.barkConfigured ?? barkObj.configured ?? barkObj.enabled),
+    authEnabled: Boolean(data.authEnabled ?? authObj.enabled),
+    version: stringValue(data.version),
+    latestRun: rawRun
+      ? {
+        status: stringValue(rawRun.status || 'completed'),
+        dryRun: Boolean(rawRun.dryRun),
+        addRequested: numberValue(isRecord(rawRun.add) ? rawRun.add.requested : rawRun.addRequested),
+        addSucceeded: numberValue(isRecord(rawRun.add) ? rawRun.add.succeeded : rawRun.addSucceeded),
+        removeRequested: numberValue(isRecord(rawRun.remove) ? rawRun.remove.requested : rawRun.removeRequested),
+        updatedAt: stringValue(rawRun.updatedAt || rawRun.completedAt || rawRun.ranAt),
+      }
+      : null,
+    baseline: {
+      saved: Boolean(baselineObj.saved || baselineObj.exists || baselineObj.savedAt),
+      updatedAt: stringValue(baselineObj.updatedAt || baselineObj.savedAt),
+      tracks: numberValue(isRecord(baselineObj.summary) ? baselineObj.summary.tracks : baselineObj.tracks),
+    },
+  };
+}
+
+function normalizePlatforms(rawPlatforms: unknown): PlatformSummary[] {
+  const byKey = platformStateByKey(rawPlatforms);
+  return (['apple', 'qq'] as PlatformKey[]).map((key) => {
+    const raw = byKey[key] || {};
+    const capabilities = isRecord(raw.capabilities) ? raw.capabilities : {};
+    const tracks = numberValue(raw.tracks ?? raw.trackCount ?? raw.count);
+    const credentialPresent = typeof raw.credentialPresent === 'boolean'
+      ? raw.credentialPresent
+      : Boolean(raw.connected || raw.tokenSaved || raw.tokenPresent || capabilities.write || (key === 'apple' && capabilities.read));
+    const status = normalizePlatformStatus(stringValue(raw.status || raw.state), credentialPresent, tracks);
+    const qualityRaw = raw.qualitySummary ?? raw.quality;
+    return {
+      key,
+      label: stringValue(raw.label) || PLATFORM_LABELS[key],
+      status,
+      connectionMode: stringValue(raw.connectionMode || raw.authMode || raw.mode || raw.source),
+      credentialPresent,
+      tracks,
+      writable: Boolean(raw.writable ?? capabilities.write ?? (key === 'qq' && status === 'connected')),
+      lastFetchedAt: stringValue(raw.lastFetchedAt || raw.fetchedAt || raw.updatedAt),
+      lastHealthCheckAt: stringValue(raw.lastHealthCheckAt || raw.healthCheckedAt || raw.checkedAt),
+      accountLabel: stringValue(raw.accountLabel || raw.uinMasked || raw.maskedUin || raw.uin),
+      playlistName: stringValue(raw.playlistName) || (key === 'qq' ? '我喜欢' : undefined),
+      tokenExpiresAt: stringValue(raw.tokenExpiresAt || raw.expiresAt),
+      tokenSource: stringValue(raw.tokenSource),
+      statusMessage: translateCode(stringValue(raw.statusMessage || raw.healthMessage || raw.message)),
+      qualitySummary: isRecord(qualityRaw) ? normalizeQualitySummary(qualityRaw) : null,
+    };
+  });
+}
+
+function normalizePlatformStatus(raw: string, credentialPresent: boolean, tracks: number): PlatformStatus {
+  const lower = raw.toLowerCase();
+  if (lower === 'expired' || lower === 'invalid' || lower === 'auth_expired') return 'expired';
+  if (lower === 'connected' || lower === 'readable' || lower === 'writable' || lower === 'online' || lower === 'ready') {
+    return credentialPresent || tracks > 0 ? 'connected' : 'not_connected';
+  }
+  if (lower === 'needs_attention' || lower === 'warning') {
+    return credentialPresent ? 'needs_attention' : 'not_connected';
+  }
+  if (lower === 'not_connected' || lower === 'disconnected' || lower === 'missing') {
+    return 'not_connected';
+  }
+  if (credentialPresent) return 'connected';
+  return tracks > 0 ? 'needs_attention' : 'not_connected';
+}
+
+function platformStateByKey(rawPlatforms: unknown): Partial<Record<PlatformKey, Record<string, unknown>>> {
+  if (Array.isArray(rawPlatforms)) {
+    return Object.fromEntries(
+      rawPlatforms
+        .filter(isRecord)
+        .map((item) => [stringValue(item.id || item.key || item.platform), item])
+        .filter(([key]) => isPlatformKey(key)),
+    ) as Partial<Record<PlatformKey, Record<string, unknown>>>;
+  }
+  if (isRecord(rawPlatforms)) {
+    return Object.fromEntries(
+      Object.entries(rawPlatforms)
+        .map(([key, value]) => [key, isRecord(value) ? value : {}])
+        .filter(([key]) => isPlatformKey(key)),
+    ) as Partial<Record<PlatformKey, Record<string, unknown>>>;
+  }
+  return {};
+}
+
+function normalizeActivityEntry(raw: Record<string, unknown>, index: number): ActivityEntry {
+  const added = raw.added ?? raw.addedCount;
+  const needsConf = raw.needsConfirmation ?? raw.reviewCount;
+  return {
+    id: stringValue(raw.id) || `act-${index}-${stringValue(raw.timestamp || raw.at)}`,
+    type: stringValue(raw.type || raw.kind || 'sync'),
+    status: stringValue(raw.status || 'completed'),
+    title: stringValue(raw.title || raw.label) || '同步记录',
+    message: translateCode(stringValue(raw.detail || raw.message || raw.summary)),
+    timestamp: stringValue(raw.timestamp || raw.at || raw.completedAt || raw.createdAt || raw.updatedAt),
+    added: added !== undefined ? numberValue(added) : undefined,
+    removed: raw.removed !== undefined ? numberValue(raw.removed) : undefined,
+    needsConfirmation: needsConf !== undefined ? numberValue(needsConf) : undefined,
+    dryRun: Boolean(raw.dryRun),
+  };
+}
+
+function normalizeAutoSyncSummary(raw: Record<string, unknown>): AutoSyncSummary {
+  const aiAuto = isRecord(raw.aiAutoResolve) ? raw.aiAutoResolve : {};
+  const aiAutoBool = typeof raw.aiAutoResolve === 'boolean' ? raw.aiAutoResolve : Boolean(aiAuto.enabled);
+  return {
+    enabled: Boolean(raw.enabled),
+    running: Boolean(raw.running),
+    intervalMinutes: numberValue(raw.intervalMinutes) || 60,
+    targets: DEFAULT_TARGETS,
+    autoExecuteAdditions: raw.autoExecuteAdditions !== false,
+    preferHighQuality: raw.preferHighQuality !== false,
+    aiAutoResolveEnabled: Boolean(raw.aiAutoResolveEnabled ?? aiAutoBool),
+    aiAutoResolveConsent: Boolean(raw.aiAutoResolveConsent ?? aiAuto.consent),
+    aiAutoResolveMinConfidence: numberValue(raw.aiAutoResolveMinConfidence ?? raw.aiMinConfidence ?? aiAuto.minConfidence) || 0.90,
+    nextRunAt: stringValue(raw.nextRunAt),
+    lastRunAt: stringValue(raw.lastRunAt),
+    lastStatus: stringValue(raw.lastStatus || 'never'),
+    lastMessage: translateCode(stringValue(raw.lastMessage)),
+    lastRunId: stringValue(raw.lastRunId),
+    consecutiveFailures: numberValue(raw.consecutiveFailures),
+    backoffUntil: stringValue(raw.backoffUntil),
+    historyCount: numberValue(raw.historyCount),
+  };
+}
+
+function normalizeAutoSyncStateResult(raw: Record<string, unknown>): AutoSyncStateResult {
+  const automation = isRecord(raw.automation) ? raw.automation : raw;
+  const history = arrayValue(raw.history).filter(isRecord).map(normalizeAutoSyncRun);
+  return {
+    automation: normalizeAutoSyncSummary(automation),
+    history,
+    run: isRecord(raw.run) ? normalizeAutoSyncRun(raw.run) : null,
+  };
+}
+
+function normalizeAutoSyncRun(raw: Record<string, unknown>): AutoSyncRunSummary {
+  const preview = isRecord(raw.preview) ? raw.preview : {};
+  const additions = isRecord(raw.additions) ? raw.additions : {};
+  return {
+    id: stringValue(raw.id),
+    trigger: stringValue(raw.trigger || 'manual'),
+    status: stringValue(raw.status || 'completed'),
+    startedAt: stringValue(raw.startedAt),
+    completedAt: stringValue(raw.completedAt),
+    dryRun: Boolean(raw.dryRun),
+    message: translateCode(stringValue(raw.message)),
+    preview: {
+      willAdd: numberValue(preview.willAdd),
+      needsConfirmation: numberValue(preview.needsConfirmation),
+      mayDelete: numberValue(preview.mayDelete),
+    },
+    additions: {
+      requested: numberValue(additions.requested),
+      succeeded: numberValue(additions.succeeded),
+      failed: numberValue(additions.failed),
+      blocked: numberValue(additions.blocked),
+    },
+    deletionSignals: numberValue(raw.deletionSignals),
+    error: translateCode(stringValue(raw.error)),
+  };
+}
+
+function normalizePreviewDetails(
+  rawData: Record<string, unknown>,
+  fallbackBucket: PreviewBucketId | 'all',
+): SyncPreviewDetails {
+  const preview = isRecord(rawData.preview) ? rawData.preview : rawData;
+  const bucket = (stringValue(preview.bucket || rawData.bucket || fallbackBucket || 'needs_confirmation') as PreviewBucketId | 'all');
+  return {
+    previewId: stringValue(rawData.previewId || preview.previewId),
+    generatedAt: stringValue(rawData.generatedAt || preview.generatedAt),
+    mode: 'canonical_mirror',
+    bucket,
+    buckets: bucketsFromCounts(rawData.counts || preview.counts),
+    total: numberValue(preview.total ?? rawData.total),
+    nextCursor: preview.nextCursor === null || rawData.nextCursor === null
+      ? null
+      : stringValue(preview.nextCursor ?? rawData.nextCursor),
+    items: arrayValue(preview.items).filter(isRecord).map(normalizePreviewItem),
+    addResolution: normalizeAddResolution(rawData.addResolution || preview.addResolution),
+  };
+}
+
+function bucketsFromCounts(rawCounts: unknown): PreviewBucketSummary[] {
+  const counts: Record<string, unknown> = Array.isArray(rawCounts)
+    ? Object.fromEntries(rawCounts.filter(isRecord).map((b) => [stringValue(b.id), b.count]))
+    : (isRecord(rawCounts) ? rawCounts : {});
+  return [
+    { id: 'needs_confirmation', label: '待确认', count: numberValue(counts.needs_confirmation ?? counts.review), risk: 'medium' },
+    { id: 'will_add', label: '待新增', count: numberValue(counts.will_add ?? counts.add), risk: 'low' },
+    { id: 'not_found', label: '未找到 / 灰歌', count: numberValue(counts.not_found), risk: 'none' },
+    { id: 'may_delete', label: '取消红心', count: numberValue(counts.may_delete ?? counts.remove), risk: 'high' },
+    { id: 'will_keep', label: '已对齐', count: numberValue(counts.will_keep ?? counts.keep), risk: 'none' },
+  ];
+}
+
+function normalizePreviewItem(raw: Record<string, unknown>): PreviewTrackItem {
+  const sourcePlatforms = arrayValue(raw.sourcePlatforms).filter(isPlatformKey);
+  const targetPlatforms = arrayValue(raw.targetPlatforms).filter(isPlatformKey);
+  const scoreValue = isRecord(raw.score) ? raw.score.total ?? raw.score.score : raw.score;
+  const resolvedTarget = normalizeTrackSummary(raw.resolvedTarget);
+  const candidateTarget = normalizeTrackSummary(raw.candidateTarget);
+  const targetTrack = normalizeTrackSummary(raw.targetTrack);
+  const addDecision = normalizeAddDecision(raw.addDecision);
+  const identityDecision = normalizeIdentityDecision(raw.identityDecision);
+  const aiReview = isRecord(raw.aiReview)
+    ? {
+      batchId: stringValue(raw.aiReview.batchId),
+      model: stringValue(raw.aiReview.model),
+      reviewedAt: stringValue(raw.aiReview.reviewedAt),
+      recommendedAction: stringValue(raw.aiReview.recommendedAction || 'needs_human'),
+      relation: stringValue(raw.aiReview.relation || 'uncertain'),
+      confidence: numberValue(raw.aiReview.confidence),
+      reason: translateCode(stringValue(raw.aiReview.reason)),
+      guarded: Boolean(raw.aiReview.guarded),
+    }
+    : null;
+
+  return {
+    id: stringValue(raw.id),
+    bucket: (stringValue(raw.bucket || 'will_keep') as PreviewBucketId),
+    action: stringValue(raw.action),
+    status: stringValue(raw.status),
+    destructive: Boolean(raw.destructive),
+    title: stringValue(raw.title) || '未命名歌曲',
+    artist: stringValue(raw.artist) || '未知歌手',
+    album: stringValue(raw.album),
+    artworkUrl: stringValue(raw.artworkUrl),
+    sourceTrack: normalizeTrackSummary(raw.sourceTrack),
+    targetTrack,
+    sourcePlatforms: sourcePlatforms.length ? sourcePlatforms : ['apple'],
+    targetPlatforms: targetPlatforms.length ? targetPlatforms : ['qq'],
+    reason: translateCode(stringValue(raw.reason)),
+    message: translateCode(stringValue(raw.message)),
+    blockedReason: translateCode(stringValue(raw.blockedReason)),
+    evidence: arrayValue(raw.evidence).map(stringValue).filter(Boolean).slice(0, 8),
+    score: scoreValue === null || scoreValue === undefined ? null : numberValue(scoreValue),
+    resolvedTarget,
+    candidateTarget,
+    alternatives: arrayValue(raw.alternatives).map(normalizeTrackSummary).filter((item): item is TrackSummary => Boolean(item)),
+    resolution: isRecord(raw.resolution)
+      ? {
+        reason: translateCode(stringValue(raw.resolution.reason)),
+        message: translateCode(stringValue(raw.resolution.message)),
+      }
+      : null,
+    addDecision,
+    identityDecision,
+    aiReview,
+    tombstoneKey: stringValue(raw.tombstoneKey),
+    tombstoneAction: stringValue(raw.tombstoneAction),
+  };
+}
+
+function mapQualityTier(raw: string): QualityTier | undefined {
+  const value = raw.trim().toLowerCase();
+  if (!value) return undefined;
+  if (value === 'dolby' || value === 'atmos') return 'atmos';
+  if (value === 'hires' || value === 'hi_res' || value === 'hi-res') return 'hires';
+  if (value === 'master') return 'master';
+  if (value === 'spatial' || value === 'galaxy') return 'galaxy';
+  if (value === 'flac' || value === 'sq' || value === 'lossless') return 'lossless';
+  if (value === 'hq') return 'hq';
+  if (value === 'standard') return 'standard';
+  if (value === 'unplayable' || value === 'gray') return 'unplayable';
+  if (value === 'unknown') return 'unknown';
+  return undefined;
+}
+
+function normalizeTrackSummary(raw: unknown): TrackSummary | null {
+  if (!isRecord(raw)) return null;
+  const qualityRaw = isRecord(raw.audioQuality) ? raw.audioQuality : (isRecord(raw.quality) ? raw.quality : {});
+  const tier = mapQualityTier(stringValue(raw.qualityTier || qualityRaw.tier || qualityRaw.best));
+  return {
+    platform: stringValue(raw.platform),
+    id: stringValue(raw.id),
+    mid: stringValue(raw.mid),
+    title: stringValue(raw.title) || '未命名歌曲',
+    artist: stringValue(raw.artist),
+    album: stringValue(raw.album),
+    durationMs: raw.durationMs === null || raw.durationMs === undefined ? null : numberValue(raw.durationMs),
+    isrc: raw.isrc === null || raw.isrc === undefined ? null : stringValue(raw.isrc),
+    songType: raw.songType === null || raw.songType === undefined ? null : numberValue(raw.songType),
+    artworkUrl: stringValue(raw.artworkUrl),
+    playable: typeof raw.playable === 'boolean' ? raw.playable : (typeof qualityRaw.playable === 'boolean' ? qualityRaw.playable : undefined),
+    qualityTier: tier,
+    qualityLabel: stringValue(raw.qualityLabel || qualityRaw.label),
+    fileSizeText: stringValue(raw.fileSizeText || qualityRaw.fileSizeText),
+    hasAtmos: Boolean(raw.hasAtmos ?? qualityRaw.hasAtmos ?? qualityRaw.hasDolby),
+    hasHiRes: Boolean(raw.hasHiRes ?? qualityRaw.hasHiRes ?? qualityRaw.hasHires),
+    hasMaster: Boolean(raw.hasMaster ?? qualityRaw.hasMaster),
+    hasGalaxy: Boolean(raw.hasGalaxy ?? qualityRaw.hasGalaxy ?? qualityRaw.hasSpatial),
+    hasLossless: Boolean(raw.hasLossless ?? qualityRaw.hasLossless ?? qualityRaw.hasFlac),
+    versionLabel: stringValue(raw.versionLabel || raw.subtitle),
+  };
+}
+
+function normalizeAddResolution(raw: unknown): AddResolutionSummary | null {
+  if (!isRecord(raw)) return null;
+  return {
+    resolvedAt: stringValue(raw.resolvedAt),
+    total: numberValue(raw.total),
+    resolved: numberValue(raw.resolved),
+    review: numberValue(raw.review),
+    notFound: numberValue(raw.notFound),
+    skipped: numberValue(raw.skipped),
+  };
+}
+
+function normalizeAddDecision(raw: unknown): PreviewTrackItem['addDecision'] {
+  if (!isRecord(raw)) return null;
+  return {
+    action: stringValue(raw.action),
+    alternativeIndex: raw.alternativeIndex === null || raw.alternativeIndex === undefined ? null : numberValue(raw.alternativeIndex),
+    batchId: stringValue(raw.batchId),
+    decidedAt: stringValue(raw.decidedAt),
+  };
+}
+
+function normalizeIdentityDecision(raw: unknown): PreviewTrackItem['identityDecision'] {
+  if (!isRecord(raw)) return null;
+  return {
+    action: stringValue(raw.action),
+    decidedAt: stringValue(raw.decidedAt),
+    originalReason: translateCode(stringValue(raw.originalReason)),
+  };
+}
+
+function normalizeSyncExecution(data: Record<string, unknown>, fallbackDryRun: boolean): SyncExecutionResult {
+  const add = isRecord(data.add) ? data.add : {};
+  const remove = isRecord(data.remove) ? data.remove : {};
+  const addResult = isRecord(data.addResult) ? data.addResult : {};
+  const removeResult = isRecord(data.removeResult) ? data.removeResult : {};
+  const dryRun = typeof data.dryRun === 'boolean' ? data.dryRun : fallbackDryRun;
+  return {
+    dryRun,
+    status: stringValue(data.status || (dryRun ? 'preview' : 'completed')),
+    action: stringValue(data.action),
+    add: {
+      requested: numberValue(add.requested ?? addResult.submitted),
+      succeeded: numberValue(addResult.added ?? add.added ?? add.succeeded ?? add.success ?? add.completed),
+      failed: numberValue(addResult.missing ?? add.failed ?? add.blocked),
+      skipped: numberValue(addResult.skipped ?? add.skipped),
+    },
+    remove: {
+      requested: numberValue(remove.requested ?? removeResult.submitted),
+      succeeded: numberValue(removeResult.removed ?? remove.removed ?? remove.succeeded ?? remove.success ?? remove.completed),
+      failed: numberValue(removeResult.stillPresent ?? remove.failed ?? remove.blocked),
+      skipped: numberValue(removeResult.skipped ?? remove.skipped),
+    },
+    backup: isRecord(data.backup) ? normalizeSyncBackup(data.backup) : null,
+    message: stringValue(data.message),
+  };
+}
+
+function normalizeSyncBackup(raw: unknown): SyncBackupSummary {
+  const data = isRecord(raw) ? raw : {};
+  const integrity = isRecord(data.integrity) ? data.integrity : {};
+  return {
+    id: stringValue(data.id),
+    createdAt: stringValue(data.createdAt),
+    previewId: stringValue(data.previewId),
+    policy: stringValue(data.policy),
+    reason: stringValue(data.reason),
+    targets: arrayValue(data.targets).filter(isRecord).map((target) => ({
+      target: stringValue(target.target),
+      fetchedAt: stringValue(target.fetchedAt),
+      count: numberValue(target.count),
+      restorable: numberValue(target.restorable),
+      checksum: stringValue(target.checksum),
+    })),
+    integrity: {
+      ok: Boolean(integrity.ok),
+      targets: arrayValue(integrity.targets).map(stringValue).filter(Boolean),
+      errors: arrayValue(integrity.errors).map(stringValue).filter(Boolean),
+    },
+  };
+}
+
+function normalizeQualitySummary(raw: Record<string, unknown>): QualitySummary {
+  const atmos = numberValue(raw.atmos ?? raw.dolby);
+  const hires = numberValue(raw.hires ?? raw.hiRes);
+  const master = numberValue(raw.master);
+  const galaxy = numberValue(raw.galaxy ?? raw.spatial);
+  const lossless = numberValue(raw.lossless ?? raw.flac ?? raw.sq);
+  const hq = numberValue(raw.hq);
+  const standard = numberValue(raw.standard);
+  const unplayable = numberValue(raw.unplayable ?? raw.gray);
+  const unknown = numberValue(raw.unknown);
+  const sum = atmos + hires + master + galaxy + lossless + hq + standard + unplayable + unknown;
+  return {
+    total: numberValue(raw.total) || sum,
+    atmos,
+    hires,
+    master,
+    galaxy,
+    lossless,
+    hq,
+    standard,
+    unplayable,
+    unknown,
+  };
+}
+
+function normalizeQualityAudit(data: Record<string, unknown>): QualityAuditResult {
+  const summaryRaw = isRecord(data.summary) ? data.summary : (isRecord(data.qualitySummary) ? data.qualitySummary : {});
+  return {
+    generatedAt: stringValue(data.generatedAt),
+    playlistName: stringValue(data.playlistName) || '我喜欢',
+    summary: normalizeQualitySummary(summaryRaw),
+    unplayable: arrayValue(data.unplayable ?? data.grayTracks).filter(isRecord).map(normalizeQualityAuditTrack),
+    upgradable: arrayValue(data.upgradable ?? data.lowQuality ?? data.nonLossless).filter(isRecord).map(normalizeQualityAuditTrack),
+    scannedAt: stringValue(data.scannedAt),
+  };
+}
+
+function normalizeQualityAuditTrack(raw: Record<string, unknown>, index: number): QualityAuditTrack {
+  const upgrade = isRecord(raw.upgradeCandidate ?? raw.upgrade) ? (raw.upgradeCandidate ?? raw.upgrade) as Record<string, unknown> : null;
+  const qualityRaw = isRecord(raw.audioQuality) ? raw.audioQuality : (isRecord(raw.quality) ? raw.quality : {});
+  const playable = typeof raw.playable === 'boolean'
+    ? raw.playable
+    : (typeof qualityRaw.playable === 'boolean' ? qualityRaw.playable : true);
+  const tier = mapQualityTier(stringValue(raw.qualityTier || qualityRaw.tier)) || (playable ? 'unknown' : 'unplayable');
+  const upgradeQuality = upgrade && isRecord(upgrade.audioQuality) ? upgrade.audioQuality : {};
+  return {
+    id: stringValue(raw.id || raw.mid) || `qa-${index}`,
+    mid: stringValue(raw.mid),
+    title: stringValue(raw.title) || '未命名歌曲',
+    artist: stringValue(raw.artist) || '未知歌手',
+    album: stringValue(raw.album),
+    artworkUrl: stringValue(raw.artworkUrl),
+    durationMs: raw.durationMs === null || raw.durationMs === undefined ? null : numberValue(raw.durationMs),
+    qualityTier: tier,
+    qualityLabel: stringValue(raw.qualityLabel || qualityRaw.label),
+    playable,
+    upgradeCandidate: upgrade
+      ? {
+        id: stringValue(upgrade.id),
+        mid: stringValue(upgrade.mid),
+        title: stringValue(upgrade.title) || stringValue(raw.title),
+        artist: stringValue(upgrade.artist) || stringValue(raw.artist),
+        album: stringValue(upgrade.album),
+        qualityTier: mapQualityTier(stringValue(upgrade.qualityTier || upgradeQuality.tier)) || 'lossless',
+        qualityLabel: stringValue(upgrade.qualityLabel || upgradeQuality.label),
+        durationMs: upgrade.durationMs === null || upgrade.durationMs === undefined ? null : numberValue(upgrade.durationMs),
+      }
+      : null,
+  };
+}
+
+function normalizeBarkSettings(data: Record<string, unknown>): BarkSettings {
+  const events = isRecord(data.events) ? data.events : {};
+  return {
+    enabled: Boolean(data.enabled),
+    configured: Boolean(data.configured),
+    maskedUrl: stringValue(data.maskedUrl || data.urlMasked),
+    source: stringValue(data.source),
+    events: {
+      authExpired: events.authExpired !== false,
+      syncAdded: events.syncAdded !== false,
+      needsAttention: events.needsAttention !== false,
+      syncFailed: events.syncFailed !== false,
+    },
+    updatedAt: stringValue(data.updatedAt),
+  };
+}
+
+function normalizeAiProviderConfig(data: Record<string, unknown>): AiProviderConfig {
+  const hasApiKey = Boolean(data.hasApiKey ?? data.hasSavedKey ?? data.hasEnvKey ?? data.configured);
+  const apiKeySource = stringValue(data.apiKeySource)
+    || (data.hasSavedKey ? 'local' : data.hasEnvKey ? 'env' : '');
+  return {
+    provider: stringValue(data.provider || 'openai-compatible'),
+    baseUrl: stringValue(data.baseUrl),
+    model: stringValue(data.model),
+    hasApiKey,
+    apiKeySource,
+    configured: Boolean(data.configured ?? hasApiKey),
+    batchSize: numberValue(data.batchSize) || 12,
+    thinking: Boolean(data.thinking ?? data.enableThinking),
+    updatedAt: stringValue(data.updatedAt),
+  };
+}
+
+function normalizeAppleConnectionResult(payload: Record<string, unknown>): AppleConnectionResult {
+  const data = unwrapData(payload);
+  const status = normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message);
+  return {
+    message: stringValue(payload.message || data.message) || status.message,
+    status,
+  };
+}
+
+function normalizeBrowserConnectionStatus(raw: unknown, fallbackMessage?: unknown): BrowserConnectionStatus {
+  const status = isRecord(raw) ? raw : {};
+  return {
+    code: stringValue(status.code),
+    message: translateCode(stringValue(status.message || fallbackMessage)) || '等待平台连接',
+    done: Boolean(status.done),
+    waiting: Boolean(status.waiting),
+    count: status.count === undefined ? undefined : numberValue(status.count),
+  };
 }
 
 function normalizeQQPlaylist(raw: Record<string, unknown>): QQPlaylistSummary {
@@ -962,1156 +1419,43 @@ function normalizeQQPlaylist(raw: Record<string, unknown>): QQPlaylistSummary {
   };
 }
 
-function normalizeAppState(payload: RawAppStateResponse): AppStateSummary {
-  const data = payload.data || {};
-  const latestPreview = data.latestPreview || data.preview || {};
-  const platforms = normalizePlatforms(data.platforms, data.validation?.live?.targets);
-  const modes = normalizeModes(data.modes);
-  const currentMode = stringValue(
-    data.syncMode?.id || data.policy?.mode || data.policy?.id || 'canonical_mirror',
-  ) as AppStateSummary['currentMode'];
-  const buckets = normalizeBuckets(latestPreview);
-  const nextAction = NEXT_ACTION_COPY[stringValue(data.nextAction)] || nextActionForBuckets(buckets);
-  return {
-    platforms,
-    currentMode,
-    modes,
-    preview: {
-      generatedAt: stringValue(latestPreview.generatedAt),
-      buckets,
-      nextAction,
-    },
-    latestRun: normalizeRecentRun(data.lastSyncRun),
-    baseline: {
-      saved: Boolean(data.baseline?.saved || data.baseline?.exists || data.baseline?.savedAt),
-      updatedAt: stringValue(data.baseline?.updatedAt || data.baseline?.savedAt),
-      added: numberValue(data.baseline?.diffAdded ?? data.baseline?.added),
-      deleted: numberValue(data.baseline?.diffDeleted ?? data.baseline?.deleted),
-    },
-    autoSync: normalizeAutoSyncSummary(data.autoSync || {}),
+function nextActionForBuckets(buckets: PreviewBucketSummary[], serverAction = ''): string {
+  const map: Record<string, string> = {
+    review_confirmation: '处理待确认歌曲',
+    confirm_deletions: '确认取消红心曲目',
+    execute_additions: '同步新增到 QQ 音乐',
+    run_sync_check: '检查两端差异',
+    up_to_date: '两端已对齐',
   };
+  if (serverAction && map[serverAction]) return map[serverAction];
+  if (buckets.some((b) => b.id === 'needs_confirmation' && b.count > 0)) return '处理待确认歌曲';
+  if (buckets.some((b) => b.id === 'will_add' && b.count > 0)) return '同步新增到 QQ 音乐';
+  if (buckets.some((b) => b.id === 'may_delete' && b.count > 0)) return '检查取消红心曲目';
+  return '两端已对齐';
 }
 
-function normalizeAutoSyncStateResult(raw: Record<string, unknown>): AutoSyncStateResult {
-  const automation = isRecord(raw.automation) ? raw.automation : {};
-  const readiness = isRecord(raw.readiness) ? raw.readiness : {};
-  const policy = isRecord(readiness.policy) ? readiness.policy : {};
-  const baseline = isRecord(readiness.baseline) ? readiness.baseline : {};
-  const liveValidation = isRecord(readiness.liveValidation) ? readiness.liveValidation : {};
-  const history = arrayValue(raw.history).filter(isRecord).map(normalizeAutoSyncRun);
-  const policyId = stringValue(policy.id || 'canonical_mirror');
-  return {
-    automation: normalizeAutoSyncSummary(automation),
-    readiness: {
-      ok: Boolean(readiness.ok),
-      reasons: arrayValue(readiness.reasons).filter(isRecord).map((reason) => ({
-        code: stringValue(reason.code),
-        platform: stringValue(reason.platform),
-        message: stringValue(reason.message),
-      })),
-      policy: {
-        id: policyId,
-        label: stringValue(policy.label || '以 Apple Music 为准'),
-      },
-      baseline: {
-        exists: Boolean(baseline.exists),
-        savedAt: stringValue(baseline.savedAt),
-        required: typeof baseline.required === 'boolean' ? baseline.required : policyId !== 'canonical_mirror',
-      },
-      snapshots: normalizeAutoSyncSnapshots(readiness.snapshots),
-      liveValidation: {
-        ok: Boolean(liveValidation.ok),
-        targets: isRecord(liveValidation.targets) ? liveValidation.targets as AutoSyncStateResult['readiness']['liveValidation']['targets'] : {},
-      },
-    },
-    history,
-    run: isRecord(raw.run) ? normalizeAutoSyncRun(raw.run) : null,
-  };
-}
-
-function normalizeAutoSyncSummary(raw: Record<string, unknown>): AutoSyncSummary {
-  return {
-    enabled: Boolean(raw.enabled),
-    running: Boolean(raw.running),
-    intervalMinutes: numberValue(raw.intervalMinutes) || 60,
-    targets: arrayValue(raw.targets).filter(isPlatformKey),
-    refreshApple: raw.refreshApple !== false,
-    refreshTargets: raw.refreshTargets !== false,
-    autoExecuteAdditions: raw.autoExecuteAdditions !== false,
-    requireBaseline: raw.requireBaseline !== false,
-    maxSourceAgeMinutes: numberValue(raw.maxSourceAgeMinutes) || 1440,
-    nextRunAt: stringValue(raw.nextRunAt),
-    lastRunAt: stringValue(raw.lastRunAt),
-    lastStatus: stringValue(raw.lastStatus || 'never') as AutoSyncSummary['lastStatus'],
-    lastMessage: stringValue(raw.lastMessage),
-    lastRunId: stringValue(raw.lastRunId),
-    historyCount: numberValue(raw.historyCount),
-  };
-}
-
-function normalizeAutoSyncRun(raw: Record<string, unknown>): AutoSyncRunSummary {
-  const preview = isRecord(raw.preview) ? raw.preview : {};
-  const additions = isRecord(raw.additions) ? raw.additions : {};
-  return {
-    id: stringValue(raw.id),
-    trigger: stringValue(raw.trigger),
-    status: stringValue(raw.status || 'never') as AutoSyncRunSummary['status'],
-    startedAt: stringValue(raw.startedAt),
-    completedAt: stringValue(raw.completedAt),
-    policy: stringValue(raw.policy || 'canonical_mirror'),
-    targets: arrayValue(raw.targets).filter(isPlatformKey),
-    dryRun: Boolean(raw.dryRun),
-    message: stringValue(raw.message),
-    snapshotRefresh: isRecord(raw.snapshotRefresh) ? raw.snapshotRefresh : {},
-    preview: {
-      previewId: stringValue(preview.previewId),
-      generatedAt: stringValue(preview.generatedAt),
-      willAdd: numberValue(preview.willAdd),
-      needsConfirmation: numberValue(preview.needsConfirmation),
-      mayDelete: numberValue(preview.mayDelete),
-    },
-    additions: {
-      requested: numberValue(additions.requested),
-      succeeded: numberValue(additions.succeeded),
-      failed: numberValue(additions.failed),
-      blocked: numberValue(additions.blocked),
-    },
-    deletionSignals: numberValue(raw.deletionSignals),
-    convergence: isRecord(raw.convergence) ? raw.convergence : null,
-    error: stringValue(raw.error),
-  };
-}
-
-function normalizeAutoSyncSnapshots(raw: unknown): AutoSyncStateResult['readiness']['snapshots'] {
-  if (!isRecord(raw)) return {};
-  return Object.fromEntries(
-    Object.entries(raw)
-      .filter(([key, value]) => isPlatformKey(key) && isRecord(value))
-      .map(([key, rawValue]) => {
-        const value = rawValue as Record<string, unknown>;
-        return [key, {
-          available: Boolean(value.available),
-          fetchedAt: stringValue(value.fetchedAt),
-          ageMinutes: value.ageMinutes === null ? null : numberValue(value.ageMinutes),
-          tracks: numberValue(value.tracks),
-        }];
-      }),
-  );
-}
-
-function normalizePlatforms(rawPlatforms: unknown, rawLiveTargets: unknown): PlatformSummary[] {
-  const liveTargets = isRecord(rawLiveTargets) ? rawLiveTargets : {};
-  const platformRecord = platformStateByKey(rawPlatforms);
-  return (Object.keys(PLATFORM_LABELS) as PlatformKey[]).map((key) => {
-    const raw = platformRecord[key] || {};
-    const live = isRecord(liveTargets[key]) ? liveTargets[key] : {};
-    const capabilities = isRecord(raw.capabilities) ? raw.capabilities : {};
-    const tracks = numberValue(raw.tracks ?? raw.trackCount ?? raw.count);
-    const writable = Boolean(raw.writable || capabilities.write || live.ok);
-    return {
-      key,
-      label: stringValue(raw.label) || PLATFORM_LABELS[key],
-      credentialPresent: typeof raw.credentialPresent === 'boolean'
-        ? raw.credentialPresent
-        : Boolean(capabilities.write || (key === 'apple' && capabilities.read)),
-      status: normalizePlatformStatus({
-        key,
-        status: raw.status || raw.state,
-        tracks,
-        writable,
-        readable: Boolean(capabilities.read),
-      }),
-      tracks,
-      writable,
-      liveValidation: key === 'apple'
-        ? undefined
-        : {
-          ok: Boolean(live.ok),
-          status: stringValue(live.status || (live.ok ? 'ready' : 'missing')) as NonNullable<PlatformSummary['liveValidation']>['status'],
-          checkedAt: stringValue(live.validatedAt || live.checkedAt),
-        },
-    };
-  });
-}
-
-function platformStateByKey(rawPlatforms: unknown): Partial<Record<PlatformKey, Record<string, unknown>>> {
-  if (Array.isArray(rawPlatforms)) {
-    return Object.fromEntries(
-      rawPlatforms
-        .filter(isRecord)
-        .map((platform) => [stringValue(platform.id || platform.key || platform.platform), platform])
-        .filter(([key]) => isPlatformKey(key)),
-    ) as Partial<Record<PlatformKey, Record<string, unknown>>>;
-  }
-  if (isRecord(rawPlatforms)) {
-    return Object.fromEntries(
-      Object.entries(rawPlatforms)
-        .map(([key, value]) => [key, isRecord(value) ? value : {}])
-        .filter(([key]) => isPlatformKey(key)),
-    ) as Partial<Record<PlatformKey, Record<string, unknown>>>;
-  }
-  return {};
-}
-
-function normalizePlatformStatus(input: {
-  key: PlatformKey;
-  status: unknown;
-  tracks: number;
-  writable: boolean;
-  readable: boolean;
-}): PlatformStatus {
-  const status = stringValue(input.status);
-  if (status === 'readable' || status === 'writable' || status === 'needs_attention' || status === 'not_connected') {
-    return status;
-  }
-  if (input.key === 'apple') return input.tracks > 0 || input.readable ? 'readable' : 'needs_attention';
-  if (input.writable) return 'writable';
-  if (input.tracks > 0 || input.readable) return 'readable';
-  return 'not_connected';
-}
-
-function normalizeRecentRun(rawRun: unknown): AppStateSummary['latestRun'] {
-  if (!isRecord(rawRun)) return { status: 'none' };
-  const add = isRecord(rawRun.add) ? rawRun.add : {};
-  const remove = isRecord(rawRun.remove) ? rawRun.remove : {};
-  return {
-    status: stringValue(rawRun.status || 'completed') as NonNullable<AppStateSummary['latestRun']>['status'],
-    dryRun: Boolean(rawRun.dryRun),
-    targets: arrayValue(rawRun.targets)
-      .concat(rawRun.target ? [rawRun.target] : [])
-      .filter(isPlatformKey),
-    addRequested: numberValue(rawRun.addRequested ?? add.requested ?? rawRun.added),
-    removeRequested: numberValue(rawRun.removeRequested ?? remove.requested ?? rawRun.removed),
-    updatedAt: stringValue(rawRun.updatedAt || rawRun.completedAt || rawRun.ranAt),
-  };
-}
-
-function normalizeModes(rawModes: unknown): SyncModeSummary[] {
-  const modes = Array.isArray(rawModes) ? rawModes : [];
-  const normalized = modes
-    .filter(isRecord)
-    .map((mode) => ({
-      id: stringValue(mode.id || mode.mode) as SyncModeSummary['id'],
-      label: stringValue(mode.label || mode.name),
-      description: stringValue(mode.description),
-      risk: stringValue(mode.risk || 'medium') as SyncModeSummary['risk'],
-      recommended: Boolean(mode.recommended),
-    }))
-    .filter((mode) => mode.id && mode.label);
-  return normalized.length ? normalized : fallbackModes();
-}
-
-function normalizeBuckets(rawPreview: unknown): PreviewBucketSummary[] {
-  const preview = isRecord(rawPreview) ? rawPreview : {};
-  return bucketsFromCounts(preview.counts);
-}
-
-function normalizePreviewDetails(rawData: unknown, fallbackBucket: SyncPreviewDetails['bucket'] = 'all'): SyncPreviewDetails {
-  const data = isRecord(rawData) ? rawData : {};
-  const preview = isRecord(data.preview) ? data.preview : data;
-  const bucket = stringValue(preview.bucket || data.bucket || fallbackBucket || 'all') as SyncPreviewDetails['bucket'];
-  return {
-    previewId: stringValue(data.previewId || preview.previewId),
-    generatedAt: stringValue(data.generatedAt || preview.generatedAt),
-    mode: stringValue(data.mode || preview.mode || 'canonical_mirror') as SyncModeId,
-    bucket,
-    buckets: bucketsFromCounts(data.counts || preview.counts),
-    total: numberValue(preview.total ?? data.total),
-    nextCursor: preview.nextCursor === null || data.nextCursor === null
-      ? null
-      : stringValue(preview.nextCursor ?? data.nextCursor),
-    items: arrayValue(preview.items).filter(isRecord).map(normalizePreviewItem),
-    addResolution: normalizeAddResolution(data.addResolution || preview.addResolution),
-  };
-}
-
-function bucketsFromCounts(rawCounts: unknown): PreviewBucketSummary[] {
-  const counts = isRecord(rawCounts) ? rawCounts : {};
-  return [
-    { id: 'will_add', label: '会新增', count: numberValue(counts.will_add ?? counts.add), risk: 'low' },
-    { id: 'will_keep', label: '会保留', count: numberValue(counts.will_keep ?? counts.keep), risk: 'none' },
-    { id: 'needs_confirmation', label: '需要确认', count: numberValue(counts.needs_confirmation ?? counts.review), risk: 'medium' },
-    { id: 'not_found', label: '未找到', count: numberValue(counts.not_found), risk: 'none' },
-    { id: 'may_delete', label: '可能删除', count: numberValue(counts.may_delete ?? counts.remove), risk: 'high' },
-  ];
-}
-
-  function normalizePreviewItem(raw: Record<string, unknown>): PreviewTrackItem {
-    const sourcePlatforms = arrayValue(raw.sourcePlatforms).filter(isPlatformKey);
-    const targetPlatforms = arrayValue(raw.targetPlatforms).filter(isPlatformKey);
-    const sourcePlatform = stringValue(raw.sourcePlatform);
-    const targetPlatform = stringValue(raw.targetPlatform);
-    const scoreValue = isRecord(raw.score) ? raw.score.total ?? raw.score.score : raw.score;
-  return {
-    id: stringValue(raw.id),
-    bucket: stringValue(raw.bucket || 'will_keep') as PreviewTrackItem['bucket'],
-    action: stringValue(raw.action),
-    status: stringValue(raw.status),
-    destructive: Boolean(raw.destructive),
-    title: stringValue(raw.title) || '未命名歌曲',
-    artist: stringValue(raw.artist),
-    album: stringValue(raw.album),
-    artworkUrl: stringValue(raw.artworkUrl),
-    sourceTrack: normalizeTrackSummary(raw.sourceTrack),
-    targetTrack: normalizeTrackSummary(raw.targetTrack),
-    sourcePlatforms: sourcePlatforms.length
-      ? sourcePlatforms
-      : isPlatformKey(sourcePlatform)
-        ? [sourcePlatform]
-        : [],
-    targetPlatforms: targetPlatforms.length
-      ? targetPlatforms
-      : isPlatformKey(targetPlatform)
-        ? [targetPlatform]
-        : [],
-    reason: stringValue(raw.reason),
-    message: stringValue(raw.message),
-    blockedReason: stringValue(raw.blockedReason),
-    evidence: arrayValue(raw.evidence).map((item) => stringValue(item)).filter(Boolean).slice(0, 8),
-      score: scoreValue === null || scoreValue === undefined ? null : numberValue(scoreValue),
-    resolvedTarget: normalizeTrackSummary(raw.resolvedTarget),
-    candidateTarget: normalizeTrackSummary(raw.candidateTarget),
-    alternatives: arrayValue(raw.alternatives).map(normalizeTrackSummary).filter((item): item is TrackSummary => Boolean(item)),
-    relatedMatches: arrayValue(raw.relatedMatches).filter(isRecord).map((match) => ({
-      operationId: stringValue(match.operationId),
-      action: stringValue(match.action),
-      targetPlatform: stringValue(match.targetPlatform) as PlatformKey,
-      score: match.score === null || match.score === undefined ? null : numberValue(match.score),
-      targetTrack: normalizeTrackSummary(match.targetTrack),
-      resolvedTarget: normalizeTrackSummary(match.resolvedTarget),
-      candidateTarget: normalizeTrackSummary(match.candidateTarget),
-      alternatives: arrayValue(match.alternatives).map(normalizeTrackSummary).filter((item): item is TrackSummary => Boolean(item)),
-      addDecision: normalizeAddDecision(match.addDecision),
-      identityDecision: normalizeIdentityDecision(match.identityDecision),
-      aiReview: normalizeAddAiReview(match.aiReview),
-    })).filter((match) => isPlatformKey(match.targetPlatform)),
-    resolution: normalizeResolution(raw.resolution),
-    addDecision: normalizeAddDecision(raw.addDecision),
-    identityDecision: normalizeIdentityDecision(raw.identityDecision),
-    aiReview: normalizeAddAiReview(raw.aiReview),
-    tombstoneKey: stringValue(raw.tombstoneKey),
-    tombstoneAction: stringValue(raw.tombstoneAction),
-  };
-}
-
-function normalizeAddAiReview(raw: unknown): PreviewTrackItem['aiReview'] {
-  if (!isRecord(raw)) return null;
-  return {
-    batchId: stringValue(raw.batchId),
-    model: stringValue(raw.model),
-    reviewedAt: stringValue(raw.reviewedAt),
-    recommendedAction: stringValue(raw.recommendedAction || 'needs_human'),
-    relation: stringValue(raw.relation || 'uncertain'),
-    confidence: numberValue(raw.confidence),
-    reason: stringValue(raw.reason),
-    guarded: Boolean(raw.guarded),
-  };
-}
-
-function normalizeTrackSummary(raw: unknown): TrackSummary | null {
-  if (!isRecord(raw)) return null;
-  const platform = stringValue(raw.platform);
-  return {
-    platform: isPlatformKey(platform) ? platform : platform,
-    id: stringValue(raw.id),
-    mid: stringValue(raw.mid),
-    title: stringValue(raw.title) || '未命名歌曲',
-    artist: stringValue(raw.artist),
-    album: stringValue(raw.album),
-    durationMs: raw.durationMs === null || raw.durationMs === undefined ? null : numberValue(raw.durationMs),
-    isrc: raw.isrc === null || raw.isrc === undefined ? null : stringValue(raw.isrc),
-    songType: raw.songType === null || raw.songType === undefined ? null : numberValue(raw.songType),
-    artworkUrl: stringValue(raw.artworkUrl),
-  };
-}
-
-function normalizeResolution(raw: unknown): PreviewTrackItem['resolution'] {
-  if (!isRecord(raw)) return null;
-  return {
-    reason: stringValue(raw.reason),
-    message: stringValue(raw.message),
-  };
-}
-
-function normalizeAddDecision(raw: unknown): AddDecisionSummary | null {
-  if (!isRecord(raw)) return null;
-  return {
-    action: stringValue(raw.action),
-    alternativeIndex: raw.alternativeIndex === null || raw.alternativeIndex === undefined ? null : numberValue(raw.alternativeIndex),
-    batchId: stringValue(raw.batchId),
-    decidedAt: stringValue(raw.decidedAt),
-  };
-}
-
-function normalizeIdentityDecision(raw: unknown): PreviewTrackItem['identityDecision'] {
-  if (!isRecord(raw)) return null;
-  return {
-    action: stringValue(raw.action),
-    decidedAt: stringValue(raw.decidedAt),
-    originalReason: stringValue(raw.originalReason),
-  };
-}
-
-function normalizeAddResolution(raw: unknown): AddResolutionSummary | null {
-  if (!isRecord(raw)) return null;
-  return {
-    resolvedAt: stringValue(raw.resolvedAt),
-    targets: arrayValue(raw.targets).filter(isRecord).map((target) => ({
-      target: stringValue(target.target),
-      processed: numberValue(target.processed),
-      resolved: numberValue(target.resolved),
-      review: numberValue(target.review),
-      notFound: numberValue(target.notFound),
-      skipped: Boolean(target.skipped),
-      reason: stringValue(target.reason),
-    })),
-    total: numberValue(raw.total),
-    resolved: numberValue(raw.resolved),
-    review: numberValue(raw.review),
-    notFound: numberValue(raw.notFound),
-    skipped: numberValue(raw.skipped),
-  };
-}
-
-function normalizeAdditionDecisionResult(data: Record<string, unknown>): AdditionDecisionResult {
-  return {
-    previewId: stringValue(data.previewId),
-    generatedAt: stringValue(data.generatedAt),
-    buckets: bucketsFromCounts(data.counts),
-    addResolution: normalizeAddResolution(data.addResolution),
-    operation: isRecord(data.operation) ? normalizePreviewItem(data.operation) : null,
-    operations: arrayValue(data.operations).filter(isRecord).map(normalizePreviewItem),
-    requested: numberValue(data.requested),
-    changed: numberValue(data.changed),
-    skipped: numberValue(data.skipped),
-  };
-}
-
-function normalizeTombstoneDecisionResult(data: Record<string, unknown>): TombstoneDecisionResult {
-  const decision = isRecord(data.decision) ? data.decision : null;
-  const preview = isRecord(data.preview) ? data.preview : null;
-  return {
-    decision: decision
-      ? {
-        key: stringValue(decision.key),
-        action: stringValue(decision.action),
-        platform: stringValue(decision.platform),
-        updatedAt: stringValue(decision.updatedAt),
-      }
-      : null,
-    batch: Boolean(data.batch),
-    requested: numberValue(data.requested),
-    changed: numberValue(data.changed),
-    tombstones: normalizeTombstoneSummary(data.tombstones),
-    preview: preview
-      ? {
-        previewId: stringValue(preview.previewId),
-        generatedAt: stringValue(preview.generatedAt),
-        buckets: bucketsFromCounts(preview.counts),
-      }
-      : null,
-  };
-}
-
-function normalizeTombstoneSummary(raw: unknown): TombstoneDecisionResult['tombstones'] {
-  if (!isRecord(raw)) return null;
-  const actions = isRecord(raw.actions)
-    ? Object.fromEntries(Object.entries(raw.actions).map(([key, value]) => [key, numberValue(value)]))
-    : {};
-  return {
-    total: numberValue(raw.total),
-    updatedAt: stringValue(raw.updatedAt),
-    actions,
-  };
-}
-
-function normalizeSyncExecution(raw: unknown): SyncExecutionResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    target: stringValue(data.target),
-    targets: normalizeTargetRecord(data.targets),
-    targetOrder: arrayValue(data.targetOrder).map(stringValue).filter(Boolean),
-    dryRun: Boolean(data.dryRun),
-    action: stringValue(data.action),
-    add: normalizeExecutionAction(data.add),
-    remove: normalizeExecutionAction(data.remove),
-    convergence: normalizeConvergence(data.convergence),
-    backup: isRecord(data.backup) ? normalizeSyncBackup(data.backup) : null,
-  };
-}
-
-function normalizeSyncBackupState(raw: unknown): SyncBackupStateResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    version: numberValue(data.version),
-    updatedAt: stringValue(data.updatedAt),
-    backups: arrayValue(data.backups).map(normalizeSyncBackup),
-    restoreRuns: arrayValue(data.restoreRuns).map(normalizeSyncRestoreRun),
-  };
-}
-
-function normalizeSyncBackup(raw: unknown): SyncBackupSummary {
-  const data = isRecord(raw) ? raw : {};
-  const integrity = isRecord(data.integrity) ? data.integrity : {};
-  return {
-    id: stringValue(data.id),
-    createdAt: stringValue(data.createdAt),
-    previewId: stringValue(data.previewId),
-    policy: stringValue(data.policy),
-    reason: stringValue(data.reason),
-    targets: arrayValue(data.targets).map((entry) => {
-      const target = isRecord(entry) ? entry : {};
-      return {
-        target: stringValue(target.target),
-        fetchedAt: stringValue(target.fetchedAt),
-        count: numberValue(target.count),
-        restorable: numberValue(target.restorable),
-        checksum: stringValue(target.checksum),
-      };
-    }),
-    integrity: {
-      ok: Boolean(integrity.ok),
-      targets: arrayValue(integrity.targets).map(stringValue).filter(Boolean),
-      errors: arrayValue(integrity.errors).map(stringValue).filter(Boolean),
-    },
-  };
-}
-
-function normalizeSyncRestoreRun(raw: unknown) {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    id: stringValue(data.id),
-    backupId: stringValue(data.backupId),
-    startedAt: stringValue(data.startedAt),
-    completedAt: stringValue(data.completedAt),
-    status: stringValue(data.status),
-    dryRun: Boolean(data.dryRun),
-    targets: arrayValue(data.targets).map(stringValue).filter(Boolean),
-    summary: normalizeSyncRestorePlan(data.summary),
-    error: stringValue(data.error),
-  };
-}
-
-function normalizeSyncRestorePlan(raw: unknown) {
-  const data = isRecord(raw) ? raw : {};
-  const rawTargets = isRecord(data.targets) ? data.targets : {};
-  const targets = Object.fromEntries(Object.entries(rawTargets).map(([key, value]) => {
-    const item = isRecord(value) ? value : {};
-    return [key, {
-      backupCount: numberValue(item.backupCount),
-      currentCount: numberValue(item.currentCount),
-      missing: numberValue(item.missing),
-      unrestorable: numberValue(item.unrestorable),
-    }];
-  }));
-  return {
-    targets,
-    targetCount: numberValue(data.targetCount),
-    backupTracks: numberValue(data.backupTracks),
-    missing: numberValue(data.missing),
-    unrestorable: numberValue(data.unrestorable),
-    remainingMissing: data.remainingMissing === undefined ? undefined : numberValue(data.remainingMissing),
-  };
-}
-
-function normalizeSyncBackupRestore(raw: unknown): SyncBackupRestoreResult {
-  const data = isRecord(raw) ? raw : {};
-  const rawWrites = isRecord(data.writes) ? data.writes : {};
-  const writes = Object.fromEntries(Object.entries(rawWrites).map(([key, value]) => {
-    const item = isRecord(value) ? value : {};
-    return [key, {
-      requested: numberValue(item.requested),
-      submitted: numberValue(item.submitted),
-      accepted: numberValue(item.accepted),
-      added: numberValue(item.added),
-      alreadyPresent: numberValue(item.alreadyPresent),
-      verified: Boolean(item.verified),
-      missing: numberValue(item.missing),
-    }];
-  }));
-  return {
-    dryRun: Boolean(data.dryRun),
-    backup: normalizeSyncBackup(data.backup),
-    confirmationText: stringValue(data.confirmationText),
-    plan: normalizeSyncRestorePlan(data.plan),
-    writes,
-    restoreRun: normalizeSyncRestoreRun(data.restoreRun),
-  };
-}
-
-function normalizeExecutionAction(raw: unknown): ExecutionActionSummary {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    requested: numberValue(data.requested),
-    succeeded: numberValue(data.succeeded ?? data.success ?? data.completed),
-    failed: numberValue(data.failed),
-    skipped: numberValue(data.skipped),
-  };
-}
-
-function normalizeDeleteConfirmation(raw: unknown): DeleteConfirmationResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    target: stringValue(data.target),
-    confirmed: numberValue(data.confirmed),
-    operationIds: arrayValue(data.operationIds).map(stringValue).filter(Boolean),
-    tombstones: normalizeTombstoneSummary(data.tombstones),
-  };
-}
-
-function normalizeConvergenceResult(raw: unknown): SyncConvergenceResult {
-  const data = isRecord(raw) ? raw : {};
-  const preview = isRecord(data.preview) ? data.preview : null;
-  return {
-    mode: stringValue(data.mode),
-    convergence: normalizeConvergence(data.convergence),
-    preview: preview
-      ? {
-        previewId: stringValue(preview.previewId),
-        generatedAt: stringValue(preview.generatedAt),
-        counts: normalizeNumberRecord(preview.counts),
-        convergence: normalizeConvergence(preview.convergence),
-      }
-      : null,
-  };
-}
-
-function normalizeBaselineSave(raw: unknown): BaselineSaveResult {
-  const data = isRecord(raw) ? raw : {};
-  const baseline = isRecord(data.baseline) ? data.baseline : null;
-  const baselineSummary = isRecord(baseline?.summary) ? baseline.summary : {};
-  const activatedPolicy = isRecord(data.activatedPolicy) ? data.activatedPolicy : null;
-  const preview = isRecord(data.preview) ? data.preview : null;
-  return {
-    baseline: baseline
-      ? {
-        saved: Boolean(baseline.saved ?? true),
-        updatedAt: stringValue(baseline.updatedAt || baseline.savedAt),
-        summary: {
-          tracks: numberValue(baselineSummary.tracks ?? baselineSummary.trackCount),
-          platforms: arrayValue(baselineSummary.platforms).map(stringValue).filter(Boolean),
-        },
-      }
-      : null,
-    activatedPolicy: activatedPolicy
-      ? {
-        id: stringValue(activatedPolicy.id),
-        label: stringValue(activatedPolicy.label),
-      }
-      : null,
-    preview: preview
-      ? {
-        previewId: stringValue(preview.previewId),
-        generatedAt: stringValue(preview.generatedAt),
-        counts: normalizeNumberRecord(preview.counts),
-        convergence: normalizeConvergence(preview.convergence),
-      }
-      : null,
-  };
-}
-
-function normalizeConvergence(raw: unknown): ConvergenceSummary | null {
-  if (!isRecord(raw)) return null;
-  return {
-    exists: Boolean(raw.exists),
-    status: stringValue(raw.status),
-    converged: Boolean(raw.converged),
-    previewId: stringValue(raw.previewId),
-    generatedAt: stringValue(raw.generatedAt),
-    refreshedAt: stringValue(raw.refreshedAt),
-    openAdds: numberValue(raw.openAdds ?? raw.add),
-    openDeletes: numberValue(raw.openDeletes ?? raw.remove),
-    openReviews: numberValue(raw.openReviews ?? raw.review),
-    add: numberValue(raw.add ?? raw.openAdds),
-    remove: numberValue(raw.remove ?? raw.openDeletes),
-    review: numberValue(raw.review ?? raw.openReviews),
-    message: stringValue(raw.message),
-  };
-}
-
-function normalizeTargetRecord(raw: unknown): Partial<Record<PlatformKey, Record<string, unknown>>> {
-  if (!isRecord(raw)) return {};
-  return Object.fromEntries(
-    Object.entries(raw)
-      .filter(([key]) => isPlatformKey(key))
-      .map(([key, value]) => [key, isRecord(value) ? value : {}]),
-  ) as Partial<Record<PlatformKey, Record<string, unknown>>>;
-}
-
-function normalizeAiProvider(raw: unknown): AiProviderSummary {
-  const provider = isRecord(raw) ? raw : {};
-  return {
-    provider: stringValue(provider.provider) || 'deepseek',
-    model: stringValue(provider.model) || 'deepseek-v4-pro',
-    baseUrl: stringValue(provider.baseUrl),
-    hasApiKey: Boolean(provider.hasApiKey),
-    configured: Boolean(provider.configured || provider.hasApiKey),
-    stateExists: Boolean(provider.stateExists),
-    updatedAt: stringValue(provider.updatedAt),
-    batchSize: numberValue(provider.batchSize),
-  };
-}
-
-function normalizeAiModel(raw: unknown): MusicProfileResult['model'] {
-  if (!isRecord(raw)) return null;
-  return {
-    used: Boolean(raw.used),
-    skippedReason: stringValue(raw.skippedReason),
-    provider: isRecord(raw.provider) ? normalizeAiProvider(raw.provider) : null,
-    model: stringValue(raw.model),
-    usage: isRecord(raw.usage) ? raw.usage : undefined,
-  };
-}
-
-function normalizeMusicProfile(raw: unknown): MusicProfileResult {
-  const data = isRecord(raw) ? raw : {};
-  const summary = isRecord(data.summary) ? data.summary : {};
-  return {
-    generatedAt: stringValue(data.generatedAt),
-    updatedAt: stringValue(data.updatedAt),
-    summary: {
-      trackCount: numberValue(summary.trackCount),
-      sourceTrackCount: numberValue(summary.sourceTrackCount),
-      topArtists: normalizeNamedCounts(summary.topArtists),
-      topAlbums: normalizeNamedCounts(summary.topAlbums),
-      languages: normalizeNamedCounts(summary.languages),
-      platformCoverage: normalizeNumberRecord(summary.platformCoverage),
-      averageDurationMs: summary.averageDurationMs === null || summary.averageDurationMs === undefined
-        ? null
-        : numberValue(summary.averageDurationMs),
-      isrcCoverage: numberValue(summary.isrcCoverage),
-      reviewSignals: normalizeNumberRecord(summary.reviewSignals),
-    },
-    aiSummary: normalizeMusicAiSummary(data.aiSummary),
-    model: normalizeAiModel(data.model),
-  };
-}
-
-function normalizeMusicAiSummary(raw: unknown): MusicProfileResult['aiSummary'] {
-  if (!isRecord(raw)) return null;
-  return {
-    source: stringValue(raw.source),
-    summary: stringValue(raw.summary),
-    tasteTags: arrayValue(raw.tasteTags).map(stringValue).filter(Boolean),
-    listeningPatterns: arrayValue(raw.listeningPatterns).map(stringValue).filter(Boolean),
-    recommendationAngles: arrayValue(raw.recommendationAngles).map(stringValue).filter(Boolean),
-    caveats: arrayValue(raw.caveats).map(stringValue).filter(Boolean),
-    confidence: raw.confidence === null || raw.confidence === undefined ? undefined : numberValue(raw.confidence),
-    evidenceRefs: arrayValue(raw.evidenceRefs).map(stringValue).filter(Boolean),
-  };
-}
-
-function normalizeRecommendationAiSummary(raw: unknown): RecommendationResult['aiSummary'] {
-  if (!isRecord(raw)) return null;
-  return {
-    source: stringValue(raw.source),
-    summary: stringValue(raw.summary),
-    recommendationAngles: arrayValue(raw.recommendationAngles).map(stringValue).filter(Boolean),
-    caveats: arrayValue(raw.caveats).map(stringValue).filter(Boolean),
-    evidenceRefs: arrayValue(raw.evidenceRefs).map(stringValue).filter(Boolean),
-  };
-}
-
-function normalizeSimilarTracks(raw: unknown): SimilarTracksResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    seed: normalizeMusicCandidate(data.seed),
-    total: numberValue(data.total),
-    candidates: arrayValue(data.candidates).map(normalizeMusicCandidate).filter((item): item is MusicCandidateSummary => Boolean(item)),
-    reason: stringValue(data.reason),
-  };
-}
-
-function normalizeRecommendations(raw: unknown): RecommendationResult {
-  const data = isRecord(raw) ? raw : {};
-  const shortlist = isRecord(data.savedShortlist) ? data.savedShortlist : null;
-  return {
-    generatedAt: stringValue(data.generatedAt),
-    source: stringValue(data.source),
-    excludes: isRecord(data.excludes)
-      ? {
-        appleLiked: Boolean(data.excludes.appleLiked),
-        providerWrites: Boolean(data.excludes.providerWrites),
-      }
-      : {},
-    total: numberValue(data.total),
-    candidates: arrayValue(data.candidates).map(normalizeMusicCandidate).filter((item): item is MusicCandidateSummary => Boolean(item)),
-    aiSummary: normalizeRecommendationAiSummary(data.aiSummary),
-    model: normalizeAiModel(data.model),
-    savedShortlist: shortlist
-      ? {
-        id: stringValue(shortlist.id),
-        name: stringValue(shortlist.name),
-        trackCount: numberValue(shortlist.trackCount),
-      }
-      : null,
-  };
-}
-
-function normalizeMusicCandidate(raw: unknown): MusicCandidateSummary | null {
-  if (!isRecord(raw)) return null;
-  const track = normalizeTrackSummary(raw.track) || {
-    title: stringValue(raw.title) || 'Untitled',
-    artist: stringValue(raw.artist),
-  };
-  return {
-    key: stringValue(raw.key),
-    clusterId: stringValue(raw.clusterId),
-    track,
-    platforms: arrayValue(raw.platforms).map(stringValue).filter(Boolean),
-    platformLabels: arrayValue(raw.platformLabels).map(stringValue).filter(Boolean),
-    score: raw.score === null || raw.score === undefined ? undefined : numberValue(raw.score),
-    reasons: arrayValue(raw.reasons).map(stringValue).filter(Boolean),
-    needsReview: Boolean(raw.needsReview),
-    aiReason: stringValue(raw.aiReason),
-    aiConfidence: raw.aiConfidence === null || raw.aiConfidence === undefined ? null : numberValue(raw.aiConfidence),
-    aiEvidenceRefs: arrayValue(raw.aiEvidenceRefs).map(stringValue).filter(Boolean),
-    aiRank: raw.aiRank === null || raw.aiRank === undefined ? null : numberValue(raw.aiRank),
-    deterministicRank: raw.deterministicRank === null || raw.deterministicRank === undefined ? null : numberValue(raw.deterministicRank),
-  };
-}
-
-function normalizeAiProviderTest(raw: unknown): AiProviderTestResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    ok: Boolean(data.ok),
-    checkedAt: stringValue(data.checkedAt),
-    provider: isRecord(data.provider) ? normalizeAiProvider(data.provider) : null,
-    model: stringValue(data.model),
-    response: isRecord(data.response) ? data.response : undefined,
-    usage: isRecord(data.usage) ? data.usage : undefined,
-  };
-}
-
-function normalizeLiveValidation(raw: unknown): LiveValidationSummary {
-  const data = isRecord(raw) ? raw : {};
-  const targets = isRecord(data.targets) ? data.targets : {};
-  return {
-    ok: Boolean(data.ok),
-    generatedAt: stringValue(data.generatedAt),
-    maxAgeDays: numberValue(data.maxAgeDays),
-    targets: Object.fromEntries(
-      Object.entries(targets)
-        .filter(([key]) => isPlatformKey(key))
-        .map(([key, value]) => [key, normalizeLiveValidationTarget(key as PlatformKey, value)]),
-    ),
-  };
-}
-
-function normalizeLiveValidationTarget(target: PlatformKey, raw: unknown): NonNullable<LiveValidationSummary['targets'][PlatformKey]> {
-  const data = isRecord(raw) ? raw : {};
-  const track = isRecord(data.track) ? data.track : {};
-  const snapshots = isRecord(data.snapshots) ? data.snapshots : {};
-  const mutations = isRecord(data.mutations) ? data.mutations : {};
-  return {
-    target,
-    ok: Boolean(data.ok),
-    status: stringValue(data.status || (data.ok ? 'verified' : 'missing')),
-    message: stringValue(data.message),
-    reportFile: stringValue(data.reportFile),
-    validatedAt: stringValue(data.validatedAt),
-    ageDays: data.ageDays === null || data.ageDays === undefined ? null : numberValue(data.ageDays),
-    createdPlaylist: Boolean(data.createdPlaylist),
-    track: {
-      title: stringValue(track.title),
-      artist: stringValue(track.artist),
-    },
-    snapshots: {
-      beforeTrackCount: snapshots.beforeTrackCount === null || snapshots.beforeTrackCount === undefined ? null : numberValue(snapshots.beforeTrackCount),
-      afterAddTrackCount: snapshots.afterAddTrackCount === null || snapshots.afterAddTrackCount === undefined ? null : numberValue(snapshots.afterAddTrackCount),
-      afterRemoveTrackCount: snapshots.afterRemoveTrackCount === null || snapshots.afterRemoveTrackCount === undefined ? null : numberValue(snapshots.afterRemoveTrackCount),
-      beforeContainsTrack: snapshots.beforeContainsTrack === null || snapshots.beforeContainsTrack === undefined ? null : Boolean(snapshots.beforeContainsTrack),
-      afterAddContainsTrack: snapshots.afterAddContainsTrack === null || snapshots.afterAddContainsTrack === undefined ? null : Boolean(snapshots.afterAddContainsTrack),
-      afterRemoveContainsTrack: snapshots.afterRemoveContainsTrack === null || snapshots.afterRemoveContainsTrack === undefined ? null : Boolean(snapshots.afterRemoveContainsTrack),
-    },
-    mutations: {
-      addVerified: Boolean(mutations.addVerified),
-      removeVerified: Boolean(mutations.removeVerified),
-      added: numberValue(mutations.added),
-      removed: numberValue(mutations.removed),
-    },
-  };
-}
-
-function normalizeLiveValidationRun(raw: unknown): LiveValidationRunResult {
-  const data = isRecord(raw) ? raw : {};
-  const target = isPlatformKey(data.target) ? data.target : 'qq';
-  return {
-    target: stringValue(data.target),
-    ok: Boolean(data.ok),
-    status: stringValue(data.status),
-    message: stringValue(data.message),
-    reportWritten: data.reportWritten !== false,
-    validation: normalizeLiveValidationTarget(target, data.validation),
-  };
-}
-
-function normalizeAgentSessions(raw: unknown): AgentSessionsResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    version: numberValue(data.version),
-    updatedAt: stringValue(data.updatedAt),
-    total: numberValue(data.total),
-    sessions: arrayValue(data.sessions).filter(isRecord).map((session) => ({
-      id: stringValue(session.id),
-      source: stringValue(session.source),
-      startedAt: stringValue(session.startedAt),
-      updatedAt: stringValue(session.updatedAt),
-      toolTraces: arrayValue(session.toolTraces).filter(isRecord).map((trace) => ({
-        id: stringValue(trace.id || trace.traceId),
-        traceId: stringValue(trace.traceId),
-        tool: stringValue(trace.tool),
-        source: stringValue(trace.source),
-        status: stringValue(trace.status),
-        readOnly: Boolean(trace.readOnly),
-        localDraft: Boolean(trace.localDraft),
-        mutatesProvider: Boolean(trace.mutatesProvider),
-        exposesCredentials: Boolean(trace.exposesCredentials),
-        calledAt: stringValue(trace.calledAt),
-        durationMs: numberValue(trace.durationMs),
-        evidenceRefs: arrayValue(trace.evidenceRefs).map(stringValue).filter(Boolean),
-        argumentsSummary: isRecord(trace.argumentsSummary) ? trace.argumentsSummary : {},
-        resultSummary: isRecord(trace.resultSummary) ? trace.resultSummary : {},
-        feedback: isRecord(trace.feedback)
-          ? {
-            label: stringValue(trace.feedback.label),
-            source: stringValue(trace.feedback.source),
-            updatedAt: stringValue(trace.feedback.updatedAt),
-          }
-          : null,
-      })),
-    })),
-  };
-}
-
-function normalizeAgentChat(raw: unknown): AgentChatResult {
-  const data = isRecord(raw) ? raw : {};
-  const result = isRecord(data.result) ? data.result : {};
-  const evidenceRefs = [
-    ...arrayValue(result.evidenceRefs).map(stringValue).filter(Boolean),
-    ...arrayValue(isRecord(result.explanation) ? result.explanation.evidenceRefs : []).map(stringValue).filter(Boolean),
-  ];
-  return {
-    sessionId: stringValue(data.sessionId),
-    traceId: stringValue(data.traceId),
-    message: stringValue(data.message),
-    tool: stringValue(data.tool),
-    readOnly: data.readOnly !== false,
-    localDraft: Boolean(data.localDraft),
-    mutatesProvider: Boolean(data.mutatesProvider),
-    exposesCredentials: Boolean(data.exposesCredentials),
-    evidenceRefs: [...new Set(evidenceRefs)].slice(0, 8),
-    resultSummary: summarizeAgentChatResult(stringValue(data.tool), result),
-  };
-}
-
-function summarizeAgentChatResult(tool: string, result: Record<string, unknown>): Record<string, unknown> {
-  if (tool === 'get_library_summary') {
-    const platforms = arrayValue(result.platforms);
-    return {
-      platformCount: platforms.length,
-      nextAction: stringValue(result.nextAction),
-    };
-  }
-  if (tool === 'get_sync_policy') {
-    return {
-      currentMode: stringValue(isRecord(result.current) ? result.current.id || result.current.mode : ''),
-      modeCount: arrayValue(result.modes).length,
-    };
-  }
-  if (tool === 'get_sync_preview' || tool === 'draft_sync_operations') {
-    return {
-      exists: result.exists !== false,
-      bucket: stringValue(result.bucket),
-      total: numberValue(result.total),
-      returned: arrayValue(result.items).length,
-    };
-  }
-  if (tool === 'get_track_evidence') {
-    return {
-      exists: result.exists !== false,
-      bucket: stringValue(result.bucket),
-      recommendedAction: stringValue(isRecord(result.explanation) ? result.explanation.recommendedAction : ''),
-      evidenceRefCount: arrayValue(result.evidenceRefs).length,
-    };
-  }
-  if (tool === 'get_baseline_diff') {
-    const diff = isRecord(result.diff) ? result.diff : {};
-    const summary = isRecord(diff.summary) ? diff.summary : {};
-    return {
-      exists: result.exists !== false,
-      status: stringValue(diff.status || result.status),
-      added: numberValue(summary.added),
-      deleted: numberValue(summary.deleted),
-      exampleCount: arrayValue(diff.examples).length,
-    };
-  }
-  if (tool === 'get_review_queue') {
-    const counts = isRecord(result.counts) ? result.counts : {};
-    return {
-      exists: result.exists !== false,
-      bucket: stringValue(result.bucket),
-      total: numberValue(result.total),
-      returned: arrayValue(result.items).length,
-      needsConfirmation: numberValue(counts.needs_confirmation),
-      mayDelete: numberValue(counts.may_delete),
-    };
-  }
-  if (tool === 'get_taste_profile') {
-    const summary = isRecord(result.summary) ? result.summary : {};
-    return {
-      trackCount: numberValue(summary.trackCount),
-      topArtistCount: arrayValue(summary.topArtists).length,
-      modelUsed: Boolean(isRecord(result.model) ? result.model.used : false),
-    };
-  }
-  if (tool === 'find_similar_tracks') {
-    return {
-      hasSeed: Boolean(result.seed),
-      total: numberValue(result.total),
-      returned: arrayValue(result.candidates).length,
-    };
-  }
-  if (tool === 'recommend_by_profile' || tool === 'save_local_shortlist') {
-    const shortlist = isRecord(result.savedShortlist) ? result.savedShortlist : {};
-    return {
-      total: numberValue(result.total),
-      returned: arrayValue(result.candidates).length,
-      savedShortlist: Boolean(shortlist.trackCount),
-      providerWrites: Boolean(isRecord(result.excludes) ? result.excludes.providerWrites : false),
-    };
-  }
-  return {
-    resultType: Array.isArray(result) ? 'array' : typeof result,
-  };
-}
-
-function normalizeAgentFeedback(raw: unknown): AgentTraceFeedbackResult {
-  const data = isRecord(raw) ? raw : {};
-  return {
-    sessionId: stringValue(data.sessionId),
-    traceId: stringValue(data.traceId),
-    feedback: isRecord(data.feedback)
-      ? {
-        label: stringValue(data.feedback.label),
-        source: stringValue(data.feedback.source),
-        updatedAt: stringValue(data.feedback.updatedAt),
-      }
-      : null,
-    sessions: isRecord(data.sessions) ? normalizeAgentSessions(data.sessions) : null,
-  };
-}
-
-function normalizeNamedCounts(raw: unknown): NamedCountSummary[] {
-  return arrayValue(raw)
-    .filter(isRecord)
-    .map((item) => ({
-      name: stringValue(item.name),
-      count: numberValue(item.count),
-    }))
-    .filter((item) => item.name);
-}
-
-function normalizeNumberRecord(raw: unknown): Record<string, number> {
-  if (!isRecord(raw)) return {};
-  return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, numberValue(value)]));
-}
-
-function fallbackModes(): SyncModeSummary[] {
-  return [
-    {
-      id: 'canonical_mirror',
-      label: '以 Apple Music 为准',
-      description: 'Apple Music 是标准，QQ 音乐和网易云音乐跟随它。',
-      risk: 'medium',
-      recommended: true,
-    },
-    {
-      id: 'union_convergence',
-      label: '合并所有平台',
-      description: '任一平台喜欢过的歌都会补到其他平台，默认不删除。',
-      risk: 'low',
-    },
-    {
-      id: 'managed_bidirectional',
-      label: '双向同步',
-      description: '新增和删除都会尝试同步，删除前必须确认。',
-      risk: 'high',
-    },
-    {
-      id: 'read_only_analysis',
-      label: '只分析，不修改',
-      description: '只查看差异、画像和推荐，不修改任何平台。',
-      risk: 'none',
-    },
-  ];
-}
-
-function nextActionForBuckets(buckets: PreviewBucketSummary[]): string {
-  if (buckets.some((bucket) => bucket.id === 'needs_confirmation' && bucket.count > 0)) return '先处理需要确认的歌曲';
-  if (buckets.some((bucket) => bucket.id === 'may_delete' && bucket.count > 0)) return '查看可能删除的歌曲';
-  if (buckets.some((bucket) => bucket.id === 'will_add' && bucket.count > 0)) return '可以先同步新增';
-  return '连接平台后开始同步检查';
-}
-
-function normalizeAppleConnectionResult(payload: Record<string, unknown>): AppleConnectionResult {
-  const status = normalizeBrowserConnectionStatus(payload.status, payload.message);
-  return {
-    message: stringValue(payload.message) || status.message || '正在连接 Apple Music。',
-    status,
-  };
-}
-
-function normalizeBrowserConnectionStatus(raw: unknown, fallbackMessage: unknown): BrowserConnectionStatus {
-  const status = isRecord(raw) ? raw : {};
-  return {
-    code: stringValue(status.code) || 'unknown',
-    message: stringValue(status.message || fallbackMessage),
-    done: Boolean(status.done),
-    waiting: Boolean(status.waiting),
-    count: numberValue(status.count),
-  };
-}
-
-function imageDataValue(value: unknown): string | undefined {
-  const image = stringValue(value);
-  return image.startsWith('data:image/png;base64,') ? image : undefined;
+function isPlatformKey(value: unknown): value is PlatformKey {
+  return value === 'apple' || value === 'qq';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function numberValue(value: unknown): number {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : 0;
-}
-
-function stringValue(value: unknown): string {
-  return String(value || '').trim();
-}
-
 function arrayValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-function isPlatformKey(value: unknown): value is PlatformKey {
-  return value === 'apple' || value === 'qq' || value === 'netease';
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value);
 }
 
-function apiErrorMessage(payload: RawApiResponse, fallback: string): string {
-  if (payload.error) return payload.error;
-  if (payload.message) return payload.message;
-  if (payload.data) {
-    if (typeof payload.data === 'string') return payload.data;
-    const nested = errorMessage(payload.data);
-    if (nested) return nested;
-  }
-  return fallback;
+function imageDataValue(value: unknown): string {
+  const text = stringValue(value).trim();
+  return text.startsWith('data:image/') || text.startsWith('https://') || text.startsWith('http://') ? text : '';
 }
 
-function errorMessage(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (!isRecord(value)) return '';
-  return stringValue(value.error || value.message);
+function numberValue(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }

@@ -54,7 +54,7 @@ describe('release readiness metadata', () => {
       'scripts/migrate-state.mjs',
       'scripts/http-smoke.mjs',
       'scripts/web-app-smoke.mjs',
-      'scripts/ui-smoke.mjs',
+      'scripts/react-ui-smoke.mjs',
       'scripts/agent-mcp-smoke.mjs',
       'scripts/docker-smoke.mjs',
       'scripts/fetch-docker-report.mjs',
@@ -89,7 +89,6 @@ describe('release readiness metadata', () => {
     });
     assert.deepEqual(pkg.files, [
       'src/',
-      'web/',
       'web-app/',
       'scripts/',
       'docs/',
@@ -394,10 +393,8 @@ describe('release readiness metadata', () => {
   it('keeps QQ credential capture automated after opening the official login page', () => {
     const server = fs.readFileSync('src/server.js', 'utf8');
     const qqEdge = fs.readFileSync('src/qq-edge.js', 'utf8');
-    const webApp = fs.readFileSync('web/app.js', 'utf8');
-    const webHtml = fs.readFileSync('web/index.html', 'utf8');
     const reactClient = fs.readFileSync('web-app/src/api/client.ts', 'utf8');
-    const reactScreen = fs.readFileSync('web-app/src/screens/ConnectPlatformsScreen.tsx', 'utf8');
+    const reactScreen = fs.readFileSync('web-app/src/screens/ConnectScreen.tsx', 'utf8');
 
     assert.match(server, /\/api\/qq\/qr\/start/);
     assert.match(server, /\/api\/qq\/qr\/check/);
@@ -414,30 +411,20 @@ describe('release readiness metadata', () => {
     assert.match(qqEdge, /canvas\.toDataURL\('image\/png'\)/);
     assert.match(qqEdge, /Network\.getAllCookies/);
     assert.match(qqEdge, /cookie_ready/);
-    assert.match(webHtml, /QQ 扫码登录/);
-    assert.match(webHtml, /qqBrowserLoginBox/);
-    assert.match(webHtml, /qqPlaylistPicker/);
-    assert.match(webApp, /startQqBrowserLogin/);
-    assert.match(webApp, /\/api\/qq\/browser\/check/);
-    assert.match(webApp, /\/api\/qq\/playlists/);
-    assert.match(webApp, /refreshQqPlaylists/);
-    assert.match(webApp, /setInterval\(checkQqBrowserLogin, 1800\)/);
-    assert.match(webApp, /QQ Cookie 已保存，正在拉取 QQ 快照/);
+    assert.doesNotMatch(server, /serveLegacyWorkbench|LEGACY_ASSET_PATHS/);
+    assert.match(reactClient, /\/api\/qq\/check-health/);
     assert.match(reactClient, /\/api\/qq\/browser\/open/);
     assert.match(reactClient, /\/api\/qq\/qr\/start/);
     assert.match(reactClient, /\/api\/qq\/qr\/check/);
     assert.match(reactClient, /\/api\/qq\/browser\/check/);
     assert.match(reactClient, /\/api\/qq\/playlists/);
-    assert.match(reactClient, /\/api\/netease\/qr\/start/);
-    assert.match(reactClient, /\/api\/netease\/qr\/check/);
-    assert.match(reactScreen, /setQqPolling\(true\)/);
-    assert.match(reactScreen, /window\.setTimeout\(poll, 1800\)/);
-    assert.match(reactScreen, /refreshPlatformSnapshot\(platform\)/);
-    assert.match(reactScreen, /QQ 扫码/);
+    assert.doesNotMatch(reactClient, /\/api\/netease\//);
+    assert.match(reactScreen, /window\.setTimeout\(.*poll\(\)/);
+    assert.match(reactScreen, /refreshQQSnapshot/);
+    assert.match(reactScreen, /扫码连接 QQ 音乐/);
     assert.match(reactScreen, /微信扫码/);
-    assert.match(reactScreen, /使用本机快捷登录/);
-    assert.match(reactScreen, /登录凭据只保存在这台电脑/);
-    assert.doesNotMatch(reactScreen, /qqCookie|neteaseCookie|MUSIC_U|qm_keyst/);
+    assert.match(reactScreen, /会话仅保存在本机/);
+    assert.doesNotMatch(reactScreen, /neteaseCookie|MUSIC_U|qm_keyst/);
   });
 
   it('captures Apple Favorite Songs through the catalog playlist API before DOM fallback', () => {
@@ -463,7 +450,7 @@ describe('release readiness metadata', () => {
     const workflow = fs.readFileSync('src/workflow.js', 'utf8');
     const autoSync = fs.readFileSync('src/auto-sync.js', 'utf8');
     const runLock = fs.readFileSync('src/run-lock.js', 'utf8');
-    const reactScreen = fs.readFileSync('web-app/src/screens/AutoSyncScreen.tsx', 'utf8');
+    const reactScreen = fs.readFileSync('web-app/src/screens/SettingsScreen.tsx', 'utf8');
     const apiContract = fs.readFileSync('docs/API_CONTRACT.zh-CN.md', 'utf8');
     const stateDocs = fs.readFileSync('docs/STATE.md', 'utf8');
 
@@ -490,8 +477,8 @@ describe('release readiness metadata', () => {
     assert.match(workflow, /reviewProductIdentityCandidates/);
     assert.match(workflow, /applyProductIdentityDecision/);
     assert.match(workflow, /requestDeepSeekSyncReview/);
-    assert.match(reactScreen, /react-auto-sync-readiness/);
-    assert.match(reactScreen, /删除保持人工确认/);
+    assert.match(reactScreen, /aiAutoResolveEnabled && !aiAutoResolveConsent/);
+    assert.match(reactScreen, /取消红心永不自动删除/);
     assert.match(apiContract, /There is no setting that permits scheduled deletion/);
     assert.match(stateDocs, /data\/auto-sync\.json/);
     assert.match(stateDocs, /data\/auto-sync-runs\.json/);
@@ -503,7 +490,9 @@ describe('release readiness metadata', () => {
     const workflow = fs.readFileSync('src/workflow.js', 'utf8');
     const backup = fs.readFileSync('src/sync-backup.js', 'utf8');
     const netease = fs.readFileSync('src/providers/netease.js', 'utf8');
-    const reactScreen = fs.readFileSync('web-app/src/screens/SyncPreviewScreen.tsx', 'utf8');
+    const reactScreen = fs.readFileSync('web-app/src/screens/ReviewQueueScreen.tsx', 'utf8');
+    const audition = fs.readFileSync('web-app/src/components/VersionAuditionPanel.tsx', 'utf8');
+    const settings = fs.readFileSync('web-app/src/screens/SettingsScreen.tsx', 'utf8');
     const stateDocs = fs.readFileSync('docs/STATE.md', 'utf8');
 
     assert.match(server, /\/api\/sync\/backups/);
@@ -518,17 +507,15 @@ describe('release readiness metadata', () => {
     assert.match(backup, /RESTORE BACKUP/);
     assert.match(netease, /user_playlist/);
     assert.match(netease, /specialType/);
-    assert.match(reactScreen, /react-deletion-safety/);
-    assert.match(reactScreen, /react-preview-pagination/);
-    assert.match(reactScreen, /react-version-audition/);
-    assert.match(reactScreen, /audition-decision/);
-    assert.match(reactScreen, /可以，保留/);
-    assert.match(reactScreen, /不可以，替换/);
-    assert.match(reactScreen, /查找候选/);
-    assert.match(reactScreen, /还缺少目标平台版本/);
-    assert.match(reactScreen, /不会自动播放/);
-    assert.match(reactScreen, /继续加载/);
-    assert.match(reactScreen, /仅补回缺失歌曲/);
+    assert.match(reactScreen, /ConfirmDeleteModal/);
+    assert.match(reactScreen, /checkedDeleteItems\.map/);
+    assert.match(reactScreen, /加载更多/);
+    assert.match(reactScreen, /VersionAuditionPanel/);
+    assert.match(audition, /选此版本/);
+    assert.match(audition, /查找候选/);
+    assert.match(audition, /暂未命中 QQ 音乐候选/);
+    assert.match(audition, /点击播放时才加载音频/);
+    assert.match(settings, /每次移除前自动生成恢复点/);
     assert.match(stateDocs, /data\/sync-backups\.json/);
   });
 
@@ -540,7 +527,7 @@ describe('release readiness metadata', () => {
     assert.equal(pkg.scripts['migrate:state'], 'node ./scripts/migrate-state.mjs');
     assert.equal(pkg.scripts['smoke:http'], 'node ./scripts/http-smoke.mjs');
     assert.equal(pkg.scripts['smoke:web-app'], 'node ./scripts/web-app-smoke.mjs');
-    assert.equal(pkg.scripts['smoke:ui'], 'node ./scripts/ui-smoke.mjs');
+    assert.equal(pkg.scripts['smoke:react-ui'], 'node ./scripts/react-ui-smoke.mjs');
     assert.equal(pkg.scripts['smoke:agent-mcp'], 'node ./scripts/agent-mcp-smoke.mjs');
     assert.equal(pkg.scripts['smoke:docker'], 'node ./scripts/docker-smoke.mjs');
     assert.equal(pkg.scripts['smoke:package'], 'node ./scripts/package-smoke.mjs');
@@ -561,7 +548,7 @@ describe('release readiness metadata', () => {
       'npm run smoke:http',
       'npm run smoke:web-app',
       'npm run smoke:agent-mcp',
-      'npm run smoke:ui',
+      'npm run smoke:react-ui',
       'npm run smoke:docker',
     ]) {
       assert.match(pkg.scripts['check:release'], new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -647,13 +634,17 @@ describe('release readiness metadata', () => {
     assert.match(roadmap, /mid-only removals/);
   });
 
-  it('checks UI smoke coverage for executable delete confirmation counts', () => {
-    const uiSmoke = fs.readFileSync('scripts/ui-smoke.mjs', 'utf8');
+  it('binds the React confirmation count and submitted deletion IDs to the same selection', () => {
+    const queue = fs.readFileSync('web-app/src/screens/ReviewQueueScreen.tsx', 'utf8');
+    const modal = fs.readFileSync('web-app/src/components/ConfirmDeleteModal.tsx', 'utf8');
+    const app = fs.readFileSync('web-app/src/app/App.tsx', 'utf8');
     const readme = fs.readFileSync('README.md', 'utf8');
 
-    assert.match(uiSmoke, /executableRemove/);
-    assert.match(uiSmoke, /delete dialog should show executable remove count/);
-    assert.match(uiSmoke, /operation\.action === 'remove' && operation\.targetTrack\?\.id/);
+    assert.match(queue, /items=\{checkedDeleteItems\}/);
+    assert.match(queue, /onConfirmAndExecuteDeletions\(checkedDeleteItems\.map/);
+    assert.match(modal, /formatCount\(items\.length\)/);
+    assert.match(app, /confirmDeletions\(\{\s*previewId,[\s\S]*?operationIds,[\s\S]*?confirmed: true/);
+    assert.match(app, /executeDeletions\(\{\s*previewId,[\s\S]*?operationIds,/);
     assert.match(readme, /Delete operations require a target track `id`/);
   });
 
@@ -725,9 +716,8 @@ describe('release readiness metadata', () => {
 
   it('keeps the local web UI offline until a provider action is requested', () => {
     const webSurface = [
-      'web/index.html',
-      'web/app.js',
-      'web/styles.css',
+      'web-app/src/styles/app.css',
+      'web-app/src/screens/ConnectScreen.tsx',
       'web-app/index.html',
       'web-app/src/app/App.tsx',
       'web-app/src/api/client.ts',
