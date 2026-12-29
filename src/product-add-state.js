@@ -87,7 +87,7 @@ export function guardProductAddTargetConflicts(plan = {}, snapshots = {}) {
   const protectedTargets = dropRemovalsForKeptTargets(
     Array.isArray(plan.operations) ? plan.operations : [],
   );
-  const collapsed = collapseAcceptedExistingTargets(protectedTargets.operations);
+  const collapsed = collapseAcceptedExistingTargets(protectedTargets.operations, snapshots, plan.policy);
   const sourceOperations = collapsed.operations;
   const structuralChanges = protectedTargets.changed + collapsed.changed;
   const decisionPlan = structuralChanges ? { ...plan, operations: sourceOperations } : plan;
@@ -273,10 +273,24 @@ function dropRemovalsForKeptTargets(operations) {
   };
 }
 
-function collapseAcceptedExistingTargets(operations) {
+function collapseAcceptedExistingTargets(operations, snapshots = {}, policy = '') {
   const removalsByTarget = new Map();
   const acceptedAddsByTarget = new Map();
+  const unionAddsByTarget = new Map();
+  const keptPairKeys = new Set();
+  const keptAnyKeys = new Set();
   for (const operation of operations) {
+    if (operation.action === 'keep' && operation.status === 'ready') {
+      const srcKey = productOperationSourceKey(operation);
+      const tgtKey = productOperationTargetKey(operation, operation.targetTrack);
+      if (srcKey) keptAnyKeys.add(srcKey);
+      if (tgtKey) keptAnyKeys.add(tgtKey);
+      if (srcKey && tgtKey) {
+        keptPairKeys.add(`${srcKey}|${tgtKey}`);
+        keptPairKeys.add(`${tgtKey}|${srcKey}`);
+      }
+      continue;
+    }
     if (operation.action === 'remove' && operation.manualDecision?.action !== 'separate') {
       appendOperationByTarget(removalsByTarget, operation, operation.targetTrack);
       continue;
@@ -284,9 +298,17 @@ function collapseAcceptedExistingTargets(operations) {
     if (
       operation.action === 'add'
       && operation.status === 'ready'
-      && operation.addDecision?.action === 'accept_candidate'
+      && ['accept_candidate', 'select_alternative'].includes(operation.addDecision?.action)
     ) {
       appendOperationByTarget(acceptedAddsByTarget, operation, selectedProductAddTrack(operation));
+    }
+    if (
+      policy === 'union_convergence'
+      && operation.action === 'add'
+      && (operation.status === 'ready' || operation.status === 'pending_verification')
+      && (operation.acceptedAt || ['accept_candidate', 'select_alternative'].includes(operation.addDecision?.action))
+    ) {
+      appendOperationByTarget(unionAddsByTarget, operation, selectedProductAddTrack(operation));
     }
   }
 
@@ -318,7 +340,52 @@ function collapseAcceptedExistingTargets(operations) {
     removedIds.add(removal.id);
   }
 
-  if (!replacements.size) return { operations, changed: 0 };
+  if (policy === 'union_convergence' && unionAddsByTarget.size) {
+    const snapshotByKey = new Map();
+    for (const [platform, snapshot] of Object.entries(snapshots || {})) {
+      const normalizedPlatform = clean(platform, 40).toLowerCase();
+      if (!normalizedPlatform) continue;
+      for (const track of snapshot?.tracks || []) {
+        const providerId = clean(track?.id || track?.mid, 240);
+        if (providerId && !snapshotByKey.has(`${normalizedPlatform}:${providerId}`)) {
+          snapshotByKey.set(`${normalizedPlatform}:${providerId}`, track);
+        }
+      }
+    }
+    for (const [key, additions] of unionAddsByTarget) {
+      if (additions.length !== 1) continue;
+      const addition = additions[0];
+      if (replacements.has(addition.id) || removedIds.has(addition.id)) continue;
+      const snapshotTrack = snapshotByKey.get(key);
+      if (!snapshotTrack) continue;
+      const srcKey = productOperationSourceKey(addition);
+      if (srcKey && keptPairKeys.has(`${srcKey}|${key}`)) {
+        removedIds.add(addition.id);
+        continue;
+      }
+      if (keptAnyKeys.has(key)) continue;
+      const { acceptedAt: _clearedAcceptedAt, ...rest } = addition;
+      replacements.set(addition.id, {
+        ...rest,
+        action: 'keep',
+        status: 'ready',
+        destructive: false,
+        reason: 'accepted_existing_target',
+        message: 'The accepted candidate already exists in the target playlist and is kept in place.',
+        targetTrack: snapshotTrack,
+        candidateTrack: snapshotTrack,
+        resolvedTargetTrack: snapshotTrack,
+        blockedReason: '',
+        resolution: {
+          ...(addition.resolution || {}),
+          reason: 'accepted_existing_target',
+          message: 'The accepted target version is already present, so no add or delete is needed.',
+        },
+      });
+    }
+  }
+
+  if (!replacements.size && !removedIds.size) return { operations, changed: 0 };
   return {
     operations: operations
       .filter((operation) => !removedIds.has(operation.id))
@@ -423,7 +490,7 @@ export function productAddAiSuggestionAlreadyApplied(operation = {}) {
 function hasPersistableProductAddState(operation = {}) {
   const acceptedExistingTarget = operation.action === 'keep'
     && operation.reason === 'accepted_existing_target'
-    && operation.addDecision?.action === 'accept_candidate';
+    && ['accept_candidate', 'select_alternative'].includes(operation.addDecision?.action);
   if (operation.action !== 'add' && !acceptedExistingTarget) return false;
   return Boolean(
     operation.candidateTrack

@@ -630,6 +630,71 @@ describe('product add state', () => {
     assert.equal(guarded.plan.operations[0].status, 'needs_review');
     assert.equal(guarded.plan.operations[1], removal);
   });
+
+  it('collapses verified union_convergence accepted/alternative adds already present in target snapshot', () => {
+    const appleTrack = { platform: 'apple', id: '1148645154', title: 'Ayano No Koufukuriron', artist: 'Jin' };
+    const qqSource = { platform: 'qq', id: '101128729', title: 'アヤノの幸福理論', artist: 'じん' };
+    const pendingAlt = {
+      id: 'sync-apple-mirror-00025',
+      action: 'add',
+      status: 'pending_verification',
+      sourcePlatform: 'qq',
+      targetPlatform: 'apple',
+      sourceTrack: qqSource,
+      resolvedTargetTrack: appleTrack,
+      acceptedAt: new Date().toISOString(),
+      addDecision: { action: 'select_alternative', source: 'manual' },
+    };
+
+    const guarded = guardProductAddTargetConflicts(
+      { policy: 'union_convergence', operations: [pendingAlt] },
+      { apple: { tracks: [appleTrack] } },
+    );
+
+    assert.equal(guarded.changed, 1);
+    assert.equal(guarded.plan.operations[0].action, 'keep');
+    assert.equal(guarded.plan.operations[0].status, 'ready');
+    assert.equal(guarded.plan.operations[0].reason, 'accepted_existing_target');
+    assert.equal(guarded.plan.operations[0].acceptedAt, undefined);
+    assert.equal(guarded.plan.operations[0].targetTrack.id, '1148645154');
+
+    const persisted = upsertProductAddState(emptyProductAddState(), guarded.plan.operations);
+    assert.equal(persisted.changed, 1);
+  });
+
+  it('drops redundant union_convergence add when an existing keep already pairs the same tracks', () => {
+    const appleTrack = { platform: 'apple', id: '6765587976', title: 'Eternal Star', artist: 'Asaka' };
+    const qqTrack = { platform: 'qq', id: '215757869', title: 'Eternal Star', artist: '亚咲花' };
+    const keepOp = {
+      id: 'sync-qq-mirror-00433',
+      action: 'keep',
+      status: 'ready',
+      sourcePlatform: 'apple',
+      targetPlatform: 'qq',
+      sourceTrack: appleTrack,
+      targetTrack: qqTrack,
+    };
+    const redundantAdd = {
+      id: 'sync-apple-mirror-00021',
+      action: 'add',
+      status: 'pending_verification',
+      sourcePlatform: 'qq',
+      targetPlatform: 'apple',
+      sourceTrack: qqTrack,
+      resolvedTargetTrack: appleTrack,
+      acceptedAt: new Date().toISOString(),
+      addDecision: { action: 'accept_candidate', source: 'manual' },
+    };
+
+    const guarded = guardProductAddTargetConflicts(
+      { policy: 'union_convergence', operations: [keepOp, redundantAdd] },
+      { apple: { tracks: [appleTrack] }, qq: { tracks: [qqTrack] } },
+    );
+
+    assert.equal(guarded.changed, 1);
+    assert.equal(guarded.plan.operations.length, 1);
+    assert.equal(guarded.plan.operations[0].id, 'sync-qq-mirror-00433');
+  });
 });
 
 function addOperation(overrides = {}) {
