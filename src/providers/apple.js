@@ -546,18 +546,26 @@ export async function addAppleTracksToFavorites(trackIds, options = {}) {
   let accepted = 0;
   const token = options.musicUserToken?.trim();
   if (!token) throw new Error('缺少 Apple Music 用户令牌 (musicUserToken)。');
-  const batchSize = Math.min(25, Math.max(1, Math.floor(Number(options.batchSize) || DEFAULT_BATCH_SIZE)));
-  for (const chunk of chunkArray(ids, batchSize)) {
+  // Apple Music POST /v1/me/favorites strictly rejects multi-ID calls (HTTP 400 code 40005: "Please provide a single (1) id").
+  const delayMs = Math.max(0, Number(options.requestDelayMs ?? (options.fetchImpl ? 0 : 120)));
+  for (let index = 0; index < ids.length; index += 1) {
+    const id = ids[index];
+    if (index > 0 && delayMs > 0) await sleep(delayMs);
     const url = new URL(`${APPLE_WEB_API_URL}/v1/me/favorites`);
-    url.search = new URLSearchParams({ 'ids[songs]': chunk.join(','), l: 'zh-Hans-CN', platform: 'web' });
+    url.search = new URLSearchParams({ 'ids[songs]': id, l: 'zh-Hans-CN', platform: 'web' });
     try {
       const { status } = await appleRequest(url, options, token, 'POST');
       if (!isAcceptedWriteStatus(status)) throw new Error(`Apple Music HTTP ${status}`);
-      batches.push({ status, requested: chunk.length, ids: chunk });
-      accepted += chunk.length;
+      batches.push({ status, requested: 1, ids: [id] });
+      accepted += 1;
     } catch (error) {
       if (!accepted) throw error;
-      return { ...writeResult(ids, accepted, batches), submitted: accepted + chunk.length, error: 'Apple Music 后续批次写入失败。' };
+      return {
+        ...writeResult(ids, accepted, batches),
+        submitted: accepted + 1,
+        missingIds: ids.slice(index),
+        error: 'Apple Music 后续批次写入失败。',
+      };
     }
   }
   return writeResult(ids, accepted, batches);

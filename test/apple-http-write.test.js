@@ -89,7 +89,8 @@ test('favorites batch sizes, accepted pending verification and partial errors pr
   const ids = Array.from({ length: 53 }, (_, i) => String(i + 1));
   for (const partial of [false, true]) {
     const sizes = [];
-    const result = await addAppleTracksToFavorites(ids, { musicUserToken: 'fixture', batchSize: partial ? 99 : undefined,
+    const sample = ids.slice(0, 4);
+    const result = await addAppleTracksToFavorites(sample, { musicUserToken: 'fixture', batchSize: partial ? 99 : undefined,
       fetchImpl: async (value, init) => {
         const url = new URL(value);
         assert.equal(url.pathname, '/v1/me/favorites');
@@ -97,14 +98,15 @@ test('favorites batch sizes, accepted pending verification and partial errors pr
         assert.equal(init.redirect, 'error');
         assert.equal(url.searchParams.get('l'), 'zh-Hans-CN');
         sizes.push(url.searchParams.get('ids[songs]').split(',').length);
-        return new Response(null, { status: partial && sizes.length === 2 ? 503 : sizes.length === 1 ? 202 : 204 });
+        return new Response(null, { status: partial && sizes.length === 3 ? 503 : sizes.length === 1 ? 202 : 204 });
       } });
-    assert.deepEqual(sizes, partial ? [25, 25] : [20, 20, 13]);
-    assert.equal(result.requested, ids.length);
-    assert.equal(result.accepted, partial ? 25 : 53);
+    assert.deepEqual(sizes, partial ? [1, 1, 1] : [1, 1, 1, 1]);
+    assert.equal(result.requested, sample.length);
+    assert.equal(result.accepted, partial ? 2 : 4);
     assert.equal(result.added, result.accepted);
     assert.equal(result.pendingVerification, true);
     assert.equal(result.verified, false);
     assert.equal(Boolean(result.error), partial);
+    if (partial) assert.deepEqual(result.missingIds, ['3', '4']);
   }
 });
