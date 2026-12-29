@@ -26,7 +26,7 @@ const SYNC_MODE = 'policy_sync';
 const SYNC_POLICIES = new Set(['canonical_mirror', 'union_convergence', 'managed_bidirectional', 'read_only_analysis']);
 const SYNC_PLATFORMS = new Set(['apple', 'qq', 'netease']);
 const SYNC_OPERATION_ACTIONS = new Set(['keep', 'add', 'remove', 'review']);
-const SYNC_OPERATION_STATUSES = new Set(['ready', 'needs_resolution', 'needs_review', 'not_found', 'blocked']);
+const SYNC_OPERATION_STATUSES = new Set(['pending_verification', 'ready', 'needs_resolution', 'needs_review', 'not_found', 'blocked']);
 const TOMBSTONE_ACTIONS = new Set(['confirm_global_delete', 'ignore', 'restore', 'current_platform_only']);
 const SYNC_POLICY_DELETE_MODES = new Set(['ask', 'manual', 'never', 'confirm_each']);
 const AGENT_TRACE_FEEDBACK_LABELS = new Set(['useful', 'not_enough_evidence', 'incorrect']);
@@ -65,6 +65,11 @@ const SECRET_FIELD_NAMES = new Set([
   'access_token',
   'refreshtoken',
   'refresh_token',
+  'refresh_key',
+  'qqmusic_key',
+  'musickey',
+  'musicusertoken',
+  'music_user_token',
   'authorization',
   'bearer',
   'password',
@@ -218,7 +223,7 @@ export function validateSyncPolicyState(state) {
   }
 
   if (state.targets !== undefined) {
-    validatePlatformArray(report, '$.targets', state.targets, { required: false, allowApple: false });
+    validatePlatformArray(report, '$.targets', state.targets, { required: false, allowApple: state.policy === 'union_convergence' });
   }
 
   if (state.deletionPolicy !== undefined && !SYNC_POLICY_DELETE_MODES.has(state.deletionPolicy)) {
@@ -395,7 +400,7 @@ export function validateAutoSyncState(state) {
   if (!Number.isInteger(state.intervalMinutes) || state.intervalMinutes < 15 || state.intervalMinutes > 1440) {
     addError(report, '$.intervalMinutes', 'Auto-sync interval must be an integer from 15 to 1440 minutes.');
   }
-  validatePlatformArray(report, '$.targets', state.targets, { required: true, allowApple: false });
+  validatePlatformArray(report, '$.targets', state.targets, { required: true, allowApple: true });
   for (const key of ['refreshApple', 'refreshTargets', 'autoExecuteAdditions', 'requireBaseline']) {
     if (typeof state[key] !== 'boolean') addError(report, `$.${key}`, `Auto-sync ${key} must be boolean.`);
   }
@@ -729,6 +734,8 @@ function validateSyncOperation(report, operation, index, policy) {
   }
 
   if (operation.action === 'remove') {
+    if (policy === 'union_convergence') addError(report, `${base}.action`, 'Union convergence cannot contain remove operations.');
+    if (operation.targetPlatform === 'apple' && operation.status !== 'blocked') addError(report, `${base}.targetPlatform`, 'Apple Music does not support removals.');
     if (operation.destructive !== true) {
       addError(report, `${base}.destructive`, 'Remove operations must be marked destructive.');
     }
@@ -1009,8 +1016,8 @@ function validateSyncRun(report, run, index) {
   if (!['add', 'remove'].includes(run.action)) {
     addError(report, `${base}.action`, 'Sync run action must be add or remove.');
   }
-  if (!TARGET_PLATFORMS.has(run.target)) {
-    addError(report, `${base}.target`, 'Sync run target must be qq or netease.');
+  if (!TARGET_PLATFORMS.has(run.target) && !(run.target === 'apple' && run.action === 'add' && !run.remove?.requested && !run.removeResult?.submitted)) {
+    addError(report, `${base}.target`, 'Apple Music supports add runs only.');
   }
   if (typeof run.dryRun !== 'boolean') {
     addError(report, `${base}.dryRun`, 'Sync run dryRun must be boolean.');
@@ -1048,7 +1055,7 @@ function validateAutoSyncRun(report, run, index) {
   validateTimestamp(report, `${base}.startedAt`, run.startedAt, { required: true });
   validateTimestamp(report, `${base}.completedAt`, run.completedAt, { required: true });
   validatePolicyId(report, `${base}.policy`, run.policy);
-  validatePlatformArray(report, `${base}.targets`, run.targets, { required: true, allowApple: false });
+  validatePlatformArray(report, `${base}.targets`, run.targets, { required: true, allowApple: true });
   if (typeof run.dryRun !== 'boolean') addError(report, `${base}.dryRun`, 'Auto-sync run dryRun must be boolean.');
   if (run.message !== undefined && typeof run.message !== 'string') addError(report, `${base}.message`, 'Auto-sync message must be a string.');
   if (run.error !== undefined && typeof run.error !== 'string') addError(report, `${base}.error`, 'Auto-sync error must be a string.');

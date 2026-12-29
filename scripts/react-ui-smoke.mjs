@@ -110,6 +110,12 @@ async function runViewportSmoke(browserInstance, options) {
   const problems = [];
   const apiCalls = new Set();
   const qrFixture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlS7gAAAABJRU5ErkJggg==';
+  const syncModeLabel = (mode) => (
+    mode === 'canonical_mirror'
+      ? 'Apple Music → QQ 音乐（单向镜像）'
+      : 'Apple Music ↔ QQ 音乐（双向只增）'
+  );
+  let activeSyncMode = 'union_convergence';
 
   await page.route('https://api.github.com/repos/HomoLand/music-likes-sync/releases/latest', async (route) => {
     await route.fulfill({
@@ -123,28 +129,77 @@ async function runViewportSmoke(browserInstance, options) {
     });
   });
 
-  await page.route('**/api/apple/connect/start', async (route) => {
+  await page.route('**/api/app/state', async (route) => {
+    try {
+      const upstream = await route.fetch();
+      const payload = await upstream.json();
+      if (payload?.ok && payload?.data) {
+        payload.data.syncMode = {
+          id: activeSyncMode,
+          label: syncModeLabel(activeSyncMode),
+        };
+      }
+      await route.fulfill({
+        status: upstream.status(),
+        contentType: 'application/json',
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      await route.continue();
+    }
+  });
+
+  await page.route('**/api/sync/mode', async (route) => {
+    const body = route.request().postDataJSON() || {};
+    const mode = body.mode === 'canonical_mirror' ? 'canonical_mirror' : 'union_convergence';
+    activeSyncMode = mode;
+    try {
+      const upstream = await route.fetch();
+      if (upstream.ok()) {
+        const payload = await upstream.json();
+        await route.fulfill({
+          status: upstream.status(),
+          contentType: 'application/json',
+          body: JSON.stringify(payload),
+        });
+        return;
+      }
+    } catch {}
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
         ok: true,
-        message: '请在 Apple 官方窗口完成登录。',
-        status: { code: 'waiting_for_login', message: '等待 Apple 登录。', done: false, waiting: true, count: 0 },
+        data: {
+          mode,
+          syncMode: {
+            id: mode,
+            label: syncModeLabel(mode),
+          },
+        },
       }),
     });
   });
 
-  await page.route('**/api/apple/connect/check', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        ok: true,
-        message: '等待 Apple 登录。',
-        status: { code: 'waiting_for_login', message: '等待 Apple 登录。', done: false, waiting: true, count: 0 },
-      }),
-    });
+  await page.route('**/api/sync/preview*', async (route) => {
+    const reqUrl = new URL(route.request().url());
+    const target = reqUrl.searchParams.get('target') || '';
+    try {
+      const upstream = await route.fetch();
+      const payload = await upstream.json();
+      if (target && payload?.ok && payload?.data && Array.isArray(payload.data.items)) {
+        payload.data.items = payload.data.items.filter((item) => (
+          !item.targetPlatform || item.targetPlatform === target
+        ));
+      }
+      await route.fulfill({
+        status: upstream.status(),
+        contentType: 'application/json',
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      await route.continue();
+    }
   });
 
   await page.route('**/api/qq/qr/start', async (route) => {
@@ -239,10 +294,11 @@ async function runViewportSmoke(browserInstance, options) {
 
   try {
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
-    await expectVisible(page, '[data-testid="react-app-shell"]', 'React V2 shell');
+    await expectVisible(page, '[data-testid="react-app-shell"]', 'React V3 shell');
     const navCount = await page.locator('aside nav button').count();
-    assert(navCount === 4, `V2 React app should expose exactly 4 navigation items, got ${navCount}`);
+    assert(navCount === 4, `V3 React app should expose exactly 4 navigation items, got ${navCount}`);
     await expectVisible(page, '[data-testid="react-sync-center"]', 'Sync Center screen');
+    await expectVisibleText(page, '双向红心', 'Bidirectional sync mode indicator');
     await expectVisibleText(page, 'ET5T 高音质占比', 'ET5T quality summary bar');
     await assertNoHorizontalOverflow(page, 'sync center');
 
@@ -251,12 +307,16 @@ async function runViewportSmoke(browserInstance, options) {
     await expectVisible(page, '[data-testid="react-review-screen"]', 'Empty Review screen before sync check');
     await assertNoHorizontalOverflow(page, 'empty review screen');
 
-    // Screen 3: Connect Platforms
+    // Screen 3: Connect Platforms (pure-HTTP QR + Apple Token, zero browser login buttons)
     await page.getByTestId('react-nav-connect').click();
     await expectVisible(page, '[data-testid="react-connect-screen"]', 'Connect screen');
     await expectVisible(page, '[data-testid="react-apple-token-open"]', 'Apple Token action');
-    await expectVisible(page, '[data-testid="react-apple-connect"]', 'Apple browser connect action');
+    assert(
+      await page.getByTestId('react-apple-connect').count() === 0,
+      'V3 Connect screen must NOT render legacy Apple browser connect button',
+    );
     await expectVisible(page, '[data-testid="react-qq-login"]', 'QQ QR login action');
+    await expectVisible(page, '[data-testid="apple-storefront-badge"]', 'Apple storefront badge');
     await assertNoHorizontalOverflow(page, 'connect screen');
 
     await page.getByTestId('react-apple-token-open').click();
@@ -269,14 +329,31 @@ async function runViewportSmoke(browserInstance, options) {
     await assertNoHorizontalOverflow(page, 'QQ QR dialog');
     await page.getByRole('button', { name: '关闭' }).first().click();
 
-    // Screen 1 -> Generate preview -> Screen 2: Review Queue & Quality Audit
+    // Screen 1 -> Generate preview -> Screen 2: Review Queue & Quality Audit (bidirectional mode)
     await page.getByTestId('react-nav-overview').click();
     const syncCheck = waitForApi(page, '/api/sync/check');
     await page.getByTestId('react-run-sync-check').click();
     await syncCheck;
     await expectVisible(page, '[data-testid="react-review-screen"]', 'Review Queue screen');
     await expectVisible(page, '[data-testid="react-preview-list"]', 'Preview track list');
+    await expectVisibleText(page, 'Apple → QQ', 'Direction badge Apple → QQ');
+    await expectVisibleText(page, 'QQ → Apple', 'Direction badge QQ → Apple');
     await assertNoHorizontalOverflow(page, 'review queue');
+
+    // Verify server-backed target filter on will_add if direction filter pill is visible
+    const qqToAppleFilter = page.locator('[data-testid="react-review-screen"]').getByRole('button', { name: 'QQ → Apple' }).first();
+    if (await qqToAppleFilter.isVisible().catch(() => false)) {
+      const targetFilterResp = page.waitForResponse((response) => {
+        try {
+          const u = new URL(response.url());
+          return u.pathname === '/api/sync/preview' && u.searchParams.get('target') === 'apple' && response.status() < 500;
+        } catch {
+          return false;
+        }
+      }, { timeout: 15000 });
+      await qqToAppleFilter.click();
+      await targetFilterResp;
+    }
 
     // Click-to-play A/B audio alignment (must NOT autoplay or fire /api/sync/media before user clicks play)
     const reviewTab = page.getByTestId('react-preview-bucket-needs_confirmation');
@@ -305,7 +382,37 @@ async function runViewportSmoke(browserInstance, options) {
       if (await closeBtn.isVisible().catch(() => false)) await closeBtn.click();
     }
 
-    // Deletion tab pagination + modal confirmation (no English typing!)
+    // Quality Audit Tab
+    const qualityResp = waitForApi(page, '/api/quality/audit');
+    await page.getByTestId('react-preview-bucket-quality_audit').click();
+    await qualityResp;
+    await expectVisibleText(page, 'ET5T 车机音质体检', 'Quality audit heading');
+    await expectVisibleText(page, '无版权 / 灰歌', 'Grey tracks column');
+    await assertNoHorizontalOverflow(page, 'quality audit');
+
+    // Screen 4: Automation & Settings (mode switcher, Bark, AI, Backup, Update)
+    await page.getByTestId('react-nav-settings').click();
+    await expectVisible(page, '[data-testid="react-settings-screen"]', 'Settings screen');
+    await expectVisible(page, '[data-testid="sync-mode-union"]', 'Union bidirectional mode card');
+    await expectVisible(page, '[data-testid="sync-mode-canonical"]', 'Canonical mirror mode card');
+    await expectVisibleText(page, 'Bark 推送通知', 'Bark section');
+    await expectVisibleText(page, 'AI 审校模型', 'AI Provider section');
+    await expectVisibleText(page, '删前恢复点与系统信息', 'Backup & About section');
+    await page.getByRole('button', { name: '检查更新' }).click();
+    await expectVisibleText(page, '发现新版本 v0.3.0', 'Release update check');
+    await assertNoHorizontalOverflow(page, 'settings screen');
+
+    // Switch to canonical_mirror and verify may_delete pagination + modal confirmation (no English typing!)
+    const modeSwitchResp = waitForApi(page, '/api/sync/mode');
+    await page.getByTestId('sync-mode-canonical').click();
+    await modeSwitchResp;
+    await page.getByTestId('react-nav-overview').click();
+    await expectVisibleText(page, '单向镜像', 'Canonical mirror mode indicator');
+    const canonicalCheck = waitForApi(page, '/api/sync/check');
+    await page.getByTestId('react-run-sync-check').click();
+    await canonicalCheck;
+    await expectVisible(page, '[data-testid="react-review-screen"]', 'Review Queue screen (canonical)');
+
     const deleteResp = page.waitForResponse((response) => {
       try {
         const u = new URL(response.url());
@@ -329,24 +436,6 @@ async function runViewportSmoke(browserInstance, options) {
     await page.getByTestId('react-open-delete-modal').click();
     await expectVisible(page, '[data-testid="react-confirm-delete-modal"]', 'Delete confirmation modal');
     await page.getByTestId('react-confirm-delete-modal').getByRole('button', { name: '取消', exact: true }).click();
-
-    // Quality Audit Tab
-    const qualityResp = waitForApi(page, '/api/quality/audit');
-    await page.getByTestId('react-preview-bucket-quality_audit').click();
-    await qualityResp;
-    await expectVisibleText(page, 'ET5T 车机音质体检', 'Quality audit heading');
-    await expectVisibleText(page, '无版权 / 灰歌', 'Grey tracks column');
-    await assertNoHorizontalOverflow(page, 'quality audit');
-
-    // Screen 4: Automation & Settings
-    await page.getByTestId('react-nav-settings').click();
-    await expectVisible(page, '[data-testid="react-settings-screen"]', 'Settings screen');
-    await expectVisibleText(page, 'Bark 推送通知', 'Bark section');
-    await expectVisibleText(page, 'AI 审校模型', 'AI Provider section');
-    await expectVisibleText(page, '删前恢复点与系统信息', 'Backup & About section');
-    await page.getByRole('button', { name: '检查更新' }).click();
-    await expectVisibleText(page, '发现新版本 v0.3.0', 'Release update check');
-    await assertNoHorizontalOverflow(page, 'settings screen');
 
     assert(problems.length === 0, `browser problems:\n${problems.join('\n')}`);
     return {
@@ -411,6 +500,12 @@ async function seedReactAppFixtures(root) {
   await fs.mkdir(dataDir, { recursive: true });
   const fetchedAt = new Date().toISOString();
   await fs.writeFile(path.join(dataDir, 'apple.token'), 'fixture', 'utf8');
+  await fs.writeFile(path.join(dataDir, 'apple-health.json'), JSON.stringify({
+    status: 'ready',
+    checkedAt: fetchedAt,
+    storefront: 'us',
+    error: '',
+  }), 'utf8');
   await fs.writeFile(path.join(dataDir, 'qq.cookie'), 'uin=10001; qm_keyst=fixture', 'utf8');
   await fs.writeFile(path.join(dataDir, 'apple.json'), JSON.stringify({
     platform: 'apple',

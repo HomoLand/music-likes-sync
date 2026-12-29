@@ -390,35 +390,46 @@ describe('release readiness metadata', () => {
     assert.match(validationDocs, /Target-refresh convergence evidence after sync execution/);
   });
 
-  it('keeps QQ credential capture automated after opening the official login page', () => {
+  it('uses pure-HTTP QQ QR authentication without bundled browser dependencies', () => {
     const server = fs.readFileSync('src/server.js', 'utf8');
-    const qqEdge = fs.readFileSync('src/qq-edge.js', 'utf8');
+    const qqAuthHttp = fs.readFileSync('src/qq-auth-http.js', 'utf8');
     const reactClient = fs.readFileSync('web-app/src/api/client.ts', 'utf8');
     const reactScreen = fs.readFileSync('web-app/src/screens/ConnectScreen.tsx', 'utf8');
 
+    assert.equal(fs.existsSync('src/chromium.js'), false, 'src/chromium.js must be removed in V3');
+    assert.equal(fs.existsSync('src/qq-edge.js'), false, 'src/qq-edge.js must be removed in V3');
+    assert.equal(fs.existsSync('src/apple-edge.js'), false, 'src/apple-edge.js must be removed in V3');
+
+    assert.match(qqAuthHttp, /export\s+(?:async\s+)?function\s+startQQMusicQrLogin\b/);
+    assert.match(qqAuthHttp, /export\s+(?:async\s+)?function\s+checkQQMusicQrLogin\b/);
+    assert.match(qqAuthHttp, /export\s+(?:async\s+)?function\s+completeQQMusicQrLogin\b/);
+    assert.match(qqAuthHttp, /export\s+(?:async\s+)?function\s+refreshQQCredentialHttp\b/);
+
     assert.match(server, /\/api\/qq\/qr\/start/);
     assert.match(server, /\/api\/qq\/qr\/check/);
-    assert.match(server, /\/api\/qq\/browser\/check/);
+    assert.match(server, /\/api\/sync\/mode/);
     assert.match(server, /\/api\/qq\/playlists/);
-    assert.match(server, /checkQQMusicBrowserLogin/);
     assert.match(server, /completeQQMusicQrLogin/);
     assert.match(server, /credential_verifying/);
-    assert.match(server, /saveCookies\(\{ qqCookie: status\.capture\.cookie \}\)/);
     assert.match(server, /listQQPlaylists/);
-    assert.match(qqEdge, /checkQQMusicBrowserLogin/);
-    assert.match(qqEdge, /startQQMusicQrLogin/);
-    assert.match(qqEdge, /open\.weixin\.qq\.com/);
-    assert.match(qqEdge, /canvas\.toDataURL\('image\/png'\)/);
-    assert.match(qqEdge, /Network\.getAllCookies/);
-    assert.match(qqEdge, /cookie_ready/);
+    assert.doesNotMatch(server, /\/api\/apple\/connect\//);
+    assert.doesNotMatch(server, /\/api\/apple\/browser\//);
+    assert.doesNotMatch(server, /\/api\/qq\/browser\//);
     assert.doesNotMatch(server, /serveLegacyWorkbench|LEGACY_ASSET_PATHS/);
+
+    if (fs.existsSync('Dockerfile')) {
+      assert.doesNotMatch(fs.readFileSync('Dockerfile', 'utf8'), /chromium/i);
+    }
+
     assert.match(reactClient, /\/api\/qq\/check-health/);
-    assert.match(reactClient, /\/api\/qq\/browser\/open/);
     assert.match(reactClient, /\/api\/qq\/qr\/start/);
     assert.match(reactClient, /\/api\/qq\/qr\/check/);
-    assert.match(reactClient, /\/api\/qq\/browser\/check/);
+    assert.match(reactClient, /\/api\/sync\/mode/);
     assert.match(reactClient, /\/api\/qq\/playlists/);
+    assert.doesNotMatch(reactClient, /\/api\/qq\/browser\//);
+    assert.doesNotMatch(reactClient, /\/api\/apple\/connect\//);
     assert.doesNotMatch(reactClient, /\/api\/netease\//);
+
     assert.match(reactScreen, /window\.setTimeout\(.*poll\(\)/);
     assert.match(reactScreen, /refreshQQSnapshot/);
     assert.match(reactScreen, /扫码连接 QQ 音乐/);
@@ -427,21 +438,16 @@ describe('release readiness metadata', () => {
     assert.doesNotMatch(reactScreen, /neteaseCookie|MUSIC_U|qm_keyst/);
   });
 
-  it('captures Apple Favorite Songs through the catalog playlist API before DOM fallback', () => {
-    const appleEdge = fs.readFileSync('src/apple-edge.js', 'utf8');
+  it('uses pure-HTTP Apple storefront, catalog, and favorites APIs without browser automation', () => {
+    const appleProvider = fs.readFileSync('src/providers/apple.js', 'utf8');
     const server = fs.readFileSync('src/server.js', 'utf8');
     const workflow = fs.readFileSync('src/workflow.js', 'utf8');
 
-    assert.match(appleEdge, /pathSegments\.findLast/);
-    assert.match(appleEdge, /\^pl\[\.\-\]/);
-    assert.match(appleEdge, /\/v1\/catalog\/\$\{storefront\}\/playlists\/\$\{playlistId\}\/tracks/);
-    assert.match(appleEdge, /\/v1\/me\/library\/playlists\/\$\{playlistId\}\/tracks/);
-    assert.match(appleEdge, /method: 'musickit-api'/);
-    assert.match(appleEdge, /method: 'dom-scroll'/);
-    assert.match(appleEdge, /requireMusicKit/);
-    assert.match(appleEdge, /Promise\.race/);
-    assert.match(appleEdge, /pageHasReadyMusicKit/);
-    assert.match(server, /enrichStorefronts: true/);
+    assert.match(appleProvider, /fetchAppleLikedViaHttp/);
+    assert.match(appleProvider, /getAppleUserStorefront/);
+    assert.match(appleProvider, /addAppleTracksToFavorites/);
+    assert.match(appleProvider, /selectAppleFavoritePlaylist/);
+    assert.doesNotMatch(appleProvider, /apple-edge|runAppleMusicKitTask/);
     assert.match(workflow, /enrichAppleSnapshotWithStorefrontAliases/);
   });
 
@@ -462,8 +468,7 @@ describe('release readiness metadata', () => {
     assert.match(server, /runProductAutoSync\(\{ trigger: 'scheduled' \}\)/);
     assert.match(workflow, /acquireRunLock/);
     assert.match(workflow, /deletionSignals/);
-    assert.match(workflow, /enrichMetadata: true, metadataLimit: 0/);
-    assert.match(workflow, /requireMusicKit: true/);
+    assert.match(workflow, /fetchAppleLikedViaHttp/);
     assert.doesNotMatch(workflow.slice(workflow.indexOf('async function performProductAutoSync'), workflow.indexOf('export async function getProductLiveValidationState')), /executeProductSyncDeletions/);
     assert.match(autoSync, /AUTO_SYNC_MIN_INTERVAL_MINUTES = 15/);
     assert.match(autoSync, /assessAppleAutoSyncCapture/);
@@ -513,7 +518,7 @@ describe('release readiness metadata', () => {
     assert.match(reactScreen, /VersionAuditionPanel/);
     assert.match(audition, /选此版本/);
     assert.match(audition, /查找候选/);
-    assert.match(audition, /暂未命中 QQ 音乐候选/);
+    assert.match(audition, /暂未命中 \{targetLabel\} 候选/);
     assert.match(audition, /点击播放时才加载音频/);
     assert.match(settings, /每次移除前自动生成恢复点/);
     assert.match(stateDocs, /data\/sync-backups\.json/);

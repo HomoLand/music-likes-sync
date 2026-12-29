@@ -13,14 +13,11 @@ FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
-    PORT=4319 \
-    CHROME_PATH=/usr/bin/chromium-browser \
-    MUSIC_LIKES_SYNC_BROWSER_PATH=/usr/bin/chromium-browser \
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+    PORT=4319
 
 COPY package.json package-lock.json ./
 # Keep `apk add --no-cache ffmpeg` prefix for scripts/docker-smoke.mjs compatibility.
-RUN apk add --no-cache ffmpeg chromium nss freetype harfbuzz ca-certificates ttf-freefont
+RUN apk add --no-cache ffmpeg ca-certificates
 RUN npm ci --omit=dev
 
 COPY src ./src

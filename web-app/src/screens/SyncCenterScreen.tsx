@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
   Clock,
@@ -61,6 +62,7 @@ export function SyncCenterScreen({
     return () => window.clearInterval(timer);
   }, []);
 
+  const isBidirectional = appState?.currentMode === 'union_convergence';
   const apple = findPlatform(appState, 'apple');
   const qq = findPlatform(appState, 'qq');
   const buckets = appState?.preview.buckets || [];
@@ -80,15 +82,20 @@ export function SyncCenterScreen({
 
   return (
     <section className="sync-center-screen" data-testid="react-sync-center">
-      {/* Hero Pipeline Card: Apple Music -> QQ Music */}
+      {/* Hero Pipeline Card: Apple Music <-> / -> QQ Music */}
       <div className="pipeline-hero">
-        {/* Source: Apple Music */}
+        {/* Apple Music */}
         <article className="pipeline-card source">
           <div className="pipeline-card-top">
             <PlatformArtwork platform="apple" size="md" />
             <div className="pipeline-card-title">
-              <span className="eyebrow apple">源平台 · 红心基准</span>
-              <strong>Apple Music</strong>
+              <span className="eyebrow apple">{isBidirectional ? '双向同步 · 红心歌单' : '源平台 · 红心基准'}</span>
+              <div className="brand-title-row">
+                <strong>Apple Music</strong>
+                {apple.storefront ? (
+                  <span className="storefront-badge">{apple.storefront.toUpperCase()}</span>
+                ) : null}
+              </div>
             </div>
           </div>
           <div className="pipeline-card-metric">
@@ -115,8 +122,15 @@ export function SyncCenterScreen({
         {/* Flow Indicator */}
         <div className="pipeline-flow">
           <div className={autoSync?.enabled ? 'flow-orb active' : 'flow-orb'}>
-            <ArrowRight size={24} strokeWidth={2.2} />
+            {isBidirectional ? (
+              <ArrowLeftRight size={24} strokeWidth={2.2} />
+            ) : (
+              <ArrowRight size={24} strokeWidth={2.2} />
+            )}
           </div>
+          <span className={isBidirectional ? 'mode-pill bidirectional' : 'mode-pill canonical'}>
+            {isBidirectional ? '双向红心 · 只增不删' : '单向镜像 · Apple → QQ'}
+          </span>
           <button
             className="flow-status-btn"
             onClick={onOpenSettings}
@@ -148,12 +162,12 @@ export function SyncCenterScreen({
           ) : null}
         </div>
 
-        {/* Target: QQ Music */}
+        {/* QQ Music */}
         <article className="pipeline-card target">
           <div className="pipeline-card-top">
             <PlatformArtwork platform="qq" size="md" />
             <div className="pipeline-card-title">
-              <span className="eyebrow qq">目标平台 · ET5T 车机</span>
+              <span className="eyebrow qq">{isBidirectional ? '双向同步 · ET5T 车机' : '目标平台 · ET5T 车机'}</span>
               <strong>QQ 音乐「{qq.playlistName || '我喜欢'}」</strong>
             </div>
           </div>
@@ -190,7 +204,9 @@ export function SyncCenterScreen({
           >
             <span className="metric-label">待同步新增</span>
             <strong className="metric-value">{formatCount(willAddCount)}</strong>
-            <span className="metric-hint">{willAddCount > 0 ? '查看并同步到 QQ' : '暂无新增'}</span>
+            <span className="metric-hint">
+              {willAddCount > 0 ? (isBidirectional ? '查看双向待补齐曲目' : '查看并同步到 QQ') : '暂无新增'}
+            </span>
           </button>
 
           <button
@@ -214,13 +230,17 @@ export function SyncCenterScreen({
           </button>
 
           <button
-            className="metric-card danger"
-            onClick={() => onOpenReview('may_delete')}
+            className={isBidirectional && mayDeleteCount === 0 ? 'metric-card muted' : 'metric-card danger'}
+            onClick={() => onOpenReview(isBidirectional && mayDeleteCount === 0 ? 'needs_confirmation' : 'may_delete')}
             type="button"
           >
             <span className="metric-label">取消红心</span>
             <strong className="metric-value">{formatCount(mayDeleteCount)}</strong>
-            <span className="metric-hint">{mayDeleteCount > 0 ? '人工确认后移除' : '无移除信号'}</span>
+            <span className="metric-hint">
+              {isBidirectional && mayDeleteCount === 0
+                ? '只增不删模式 · 永不自动删除'
+                : (mayDeleteCount > 0 ? '人工确认后移除' : '无移除信号')}
+            </span>
           </button>
         </div>
 
@@ -229,7 +249,9 @@ export function SyncCenterScreen({
             <strong>{bothReady ? (appState?.preview.nextAction || '两端已就绪，可随时同步') : '请先完成平台连接'}</strong>
             <span>
               {bothReady
-                ? '默认启用 ET5T 高音质优先与灰歌拦截；取消红心永远保留人工确认。'
+                ? (isBidirectional
+                  ? 'Apple 新增同步最高音质到 QQ，车机 QQ 新收藏自动补回 Apple，两端均不自动删除。'
+                  : '默认启用 ET5T 高音质优先与灰歌拦截；取消红心永远保留人工确认。')
                 : `${!appleReady ? 'Apple Music' : ''}${!appleReady && !qqReady ? ' 与 ' : ''}${!qqReady ? 'QQ 音乐' : ''} 需要连接或续期后才能同步。`}
             </span>
           </div>

@@ -192,13 +192,20 @@ export function platformLabel(platform: PlatformKey | string): string {
   return platform || '未知平台';
 }
 
+export function directionLabel(targetPlatform?: PlatformKey | string): string {
+  if (targetPlatform === 'apple') return 'QQ → Apple';
+  return 'Apple → QQ';
+}
+
+export function syncModeLabel(mode?: string): string {
+  return mode === 'canonical_mirror' ? '单向镜像 · Apple → QQ' : '双向红心 · 只增不删';
+}
+
 export function connectionModeLabel(mode?: string): string {
   const map: Record<string, string> = {
     musickit_http: 'MusicKit 在线',
     http_token: 'MusicKit 在线',
     token: 'MusicKit 在线',
-    browser: '本机浏览器',
-    edge: '本机浏览器',
     cookie: 'Cookie 会话',
     qr: '扫码会话',
     import: '文件导入',
@@ -266,6 +273,14 @@ const CODE_LABELS: Record<string, string> = {
   needs_human: '建议人工试听确认',
   keep: '建议保留现有版本',
   separate: '建议替换为对应版本',
+  // Sync modes & guardrails
+  union_convergence: '双向红心 · 只增不删',
+  canonical_mirror: '单向镜像 · Apple → QQ',
+  stale_preview: '同步预览已过期，请重新检查',
+  preview_mismatch: '同步预览已更新，请重新核对',
+  qr_expired: '二维码已过期，请重新获取',
+  apple_token_missing: 'Apple Music Token 未配置',
+  apple_write_failed: 'Apple Music 写入失败',
   // Sync statuses
   completed: '已完成',
   running: '执行中',

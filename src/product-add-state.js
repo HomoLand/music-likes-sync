@@ -49,21 +49,27 @@ export function upsertProductAddState(state, operations = [], options = {}) {
   for (const operation of operations || []) {
     if (!hasPersistableProductAddState(operation)) continue;
     const key = productAddStateKey(operation);
-    next.items[key] = compactProductAddStateEntry(operation, { key, updatedAt });
+    next.items[key] = compactProductAddStateEntry(operation, { key, updatedAt, storefront: options.storefront });
     changed += 1;
   }
   if (changed) next.updatedAt = updatedAt;
   return { state: next, changed };
 }
 
-export function attachProductAddState(plan = {}, state = {}) {
+export function attachProductAddState(plan = {}, state = {}, options = {}) {
+  const storefront = clean(options.storefront ?? plan.storefront, 10).toLowerCase();
   const normalized = normalizeProductAddState(state);
   let changed = 0;
   const operations = (plan.operations || []).map((operation) => {
     if (operation.action !== 'add') return operation;
     const saved = normalized.items[productAddStateKey(operation)];
     if (!saved) return operation;
-    const restored = restoreProductAddOperation(operation, saved);
+    if (operation.targetPlatform === 'apple' && (!storefront || storefront !== saved.storefront)) return operation;
+    let restored = restoreProductAddOperation(operation, saved);
+    if (operation.targetPlatform === 'apple' && restored !== operation) {
+      const pending = saved.acceptedAt && Date.parse(saved.acceptedAt) + 10 * 60 * 1000 > Date.now();
+      restored = { ...restored, storefront, ...(pending ? { acceptedAt: saved.acceptedAt, status: 'pending_verification' } : {}) };
+    }
     if (restored !== operation) changed += 1;
     return restored;
   });
@@ -77,7 +83,7 @@ export function attachProductAddState(plan = {}, state = {}) {
   };
 }
 
-export function guardProductAddTargetConflicts(plan = {}) {
+export function guardProductAddTargetConflicts(plan = {}, snapshots = {}) {
   const protectedTargets = dropRemovalsForKeptTargets(
     Array.isArray(plan.operations) ? plan.operations : [],
   );
@@ -115,6 +121,11 @@ export function guardProductAddTargetConflicts(plan = {}) {
     .filter((operation) => operation.action !== 'add')
     .map((operation) => productOperationTargetKey(operation, operation.targetTrack))
     .filter(Boolean));
+  for (const [platform, snapshot] of Object.entries(snapshots)) {
+    for (const track of snapshot?.tracks || []) {
+      if (track.id) occupiedTargets.add(`${platform}:${track.id}`);
+    }
+  }
   const readySelectedCounts = new Map();
   const referencedTargets = new Set();
   const pendingDecisionKeys = new Set();
@@ -214,9 +225,15 @@ export function productRejectedAddCandidateKeys(plan = {}, operation = {}) {
   const keys = new Set();
   for (const candidate of plan.operations || []) {
     if (candidate.manualDecision?.action !== 'separate') continue;
-    if (productOperationSourceKey(candidate) !== sourceKey) continue;
-    for (const key of productTrackCandidateKeys(candidate.targetTrack || candidate.identityDecisionOrigin?.targetTrack)) {
-      keys.add(key);
+    const source = candidate.sourceTrack || candidate.identityDecisionOrigin?.sourceTrack;
+    const target = candidate.targetTrack || candidate.identityDecisionOrigin?.targetTrack;
+    const [, , left, right] = (candidate.decisionKey || candidate.manualDecision.key || '').split('|');
+    if (decisionTrackKey(left) === sourceKey && decisionTrackKey(right)) keys.add(decisionTrackKey(right));
+    if (decisionTrackKey(right) === sourceKey && decisionTrackKey(left)) keys.add(decisionTrackKey(left));
+    if (productOperationSourceKey(candidate) === sourceKey) {
+      for (const key of productTrackCandidateKeys(target)) keys.add(key);
+    } else if (productTrackCandidateKeys(target).includes(sourceKey)) {
+      for (const key of productTrackCandidateKeys(source)) keys.add(key);
     }
   }
   const decisionGroups = new Map();
@@ -225,8 +242,10 @@ export function productRejectedAddCandidateKeys(plan = {}, operation = {}) {
     const action = String(decision?.action || '').trim().toLowerCase();
     if (action !== 'keep' && action !== 'separate') continue;
     const parts = String(decisionKey || '').split('|');
-    if (parts.length !== 4 || decisionTrackKey(parts[2]) !== sourceKey) continue;
-    const targetKey = decisionTrackKey(parts[3]);
+    if (parts.length !== 4) continue;
+    const left = decisionTrackKey(parts[2]);
+    const right = decisionTrackKey(parts[3]);
+    const targetKey = left === sourceKey ? right : right === sourceKey ? left : '';
     if (!targetKey) continue;
     const actions = decisionGroups.get(targetKey) || new Set();
     actions.add(action);
@@ -491,6 +510,10 @@ function compactProductAddStateEntry(operation = {}, options = {}) {
   return {
     key: options.key,
     target: clean(operation.targetPlatform, 40).toLowerCase(),
+    ...(operation.targetPlatform === 'apple' ? {
+      storefront: clean(operation.storefront || options.storefront, 10).toLowerCase(),
+      ...(operation.acceptedAt ? { acceptedAt: operation.acceptedAt } : {}),
+    } : {}),
     source: compactSourceIdentity(operation.sourceTrack, operation.sourcePlatform),
     status: normalizeStatus(operation.status),
     matcherVersion: PRODUCT_ADD_MATCHER_VERSION,
@@ -511,7 +534,7 @@ function compactProductAddStateEntry(operation = {}, options = {}) {
 function restoreProductAddOperation(operation, saved = {}) {
   let candidateTrack = compactTrack(saved.candidateTrack);
   let resolvedTargetTrack = compactTrack(saved.resolvedTargetTrack);
-  let status = normalizeStatus(saved.status || operation.status);
+  let status = saved.status === 'pending_verification' ? 'ready' : normalizeStatus(saved.status || operation.status);
   const selectedTrack = resolvedTargetTrack || candidateTrack;
   const revalidation = scoreProductAddCandidate(operation.sourceTrack, selectedTrack);
   const previousScore = compactScore(saved.resolvedScore || operation.resolvedScore || operation.score);
@@ -696,7 +719,7 @@ function compactObject(value) {
 
 function normalizeStatus(value) {
   const status = clean(value, 80);
-  return ['needs_resolution', 'needs_review', 'not_found', 'ready', 'blocked'].includes(status)
+  return ['needs_resolution', 'needs_review', 'not_found', 'ready', 'blocked', 'pending_verification'].includes(status)
     ? status
     : 'needs_resolution';
 }

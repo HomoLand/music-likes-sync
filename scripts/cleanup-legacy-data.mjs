@@ -15,6 +15,7 @@ const PROTECTED_DATA_EXACT = new Set([
   'apple.json',
   'qq.json',
   'qq.cookie',
+  'qq-auth.json',
   'apple.token',
   'ai.key',
 ]);
@@ -69,6 +70,7 @@ const LEGACY_REPORT_FILES = [
 
 const OPTIONAL_EDGE_PROFILE_DIRS = [
   'apple-edge-profile',
+  'qq-edge-profile',
 ];
 
 const KNOWN_FLAGS = new Set(['--apply', '--include-edge-profiles', '--json', '--help', '-h']);
@@ -171,8 +173,9 @@ function printHelp() {
     '',
     'Options:',
     '  --apply                  Delete matched legacy files and directories.',
-    '  --include-edge-profiles  Also include data/apple-edge-profile (only after',
-    '                           migrating to Apple pure HTTP token auth).',
+    '  --include-edge-profiles  Also include legacy browser profiles',
+    '                           data/apple-edge-profile and data/qq-edge-profile',
+    '                           (only after migrating to V3 pure-HTTP auth).',
     '  --home <dir>             Target runtime directory (defaults to',
     '                           MUSIC_LIKES_SYNC_HOME or repository root).',
     '  --json                   Output structured JSON summary.',
@@ -325,7 +328,7 @@ function printHumanSummary(summary) {
   if (summary.items.length === 0) {
     console.log('No confirmed legacy files or directories found.');
     if (!summary.includeEdgeProfiles) {
-      console.log('Tip: pass --include-edge-profiles to also inspect data/apple-edge-profile.');
+      console.log('Tip: pass --include-edge-profiles to also inspect legacy browser profiles (data/apple-edge-profile, data/qq-edge-profile).');
     }
     return;
   }
@@ -341,7 +344,7 @@ function printHumanSummary(summary) {
   if (summary.mode === 'dry-run') {
     console.log('No files were removed. Re-run with --apply to delete the listed items.');
     if (!summary.includeEdgeProfiles) {
-      console.log('Add --include-edge-profiles only after migrating to Apple pure HTTP token auth.');
+      console.log('Add --include-edge-profiles to also inspect legacy browser profiles (data/apple-edge-profile, data/qq-edge-profile) after migrating to V3 pure-HTTP auth.');
     }
   }
 }

@@ -17,7 +17,7 @@ import {
   generateMatchReport,
   getState,
   importAppleContent,
-  importAppleRows,
+  saveProductSyncMode, saveQQAuthSession, ensureQQWriteCredential,
   importAppleUrl,
   saveCookies,
   FILES,
@@ -84,20 +84,12 @@ import {
   runProductAutoSync,
 } from './workflow.js';
 import {
-  captureAppleMusicPage,
-  checkAppleMusicBrowserConnection,
-  openAppleMusicBrowser,
-} from './apple-edge.js';
-import {
-  captureQQMusicCookies,
-  checkQQMusicBrowserLogin,
   checkQQMusicQrLogin,
   completeQQMusicQrLogin,
-  openQQMusicBrowser,
   startQQMusicQrLogin,
-} from './qq-edge.js';
+} from './qq-auth-http.js';
 import { createObservability } from './observability.js';
-import { listQQPlaylists } from './providers/qq.js';
+import { listQQPlaylists, verifyQQWriteAuth } from './providers/qq.js';
 import { WEB_APP_DIST_DIR, ensureDirs, formatErrorMessage, parsePort, pathExists } from './utils.js';
 
 const cliPort = process.argv[2];
@@ -118,7 +110,7 @@ const unauthorized = { ok: false, error: '需要输入访问口令', authRequire
 const progressContext = new AsyncLocalStorage();
 const tasks = new Map([
   ['/api/auto-sync/run', '自动同步'], ['/api/snapshot', '刷新快照'], ['/api/apple/refresh', '刷新 Apple Music'],
-  ['/api/apple/browser/capture', '读取 Apple Music'], ['/api/apple/connect/start', '连接 Apple Music'], ['/api/apple/connect/check', '连接 Apple Music'],
+  ['/api/sync/mode', '切换同步模式'],
   ['/api/sync/check', '检查同步'], ['/api/sync/resolve-additions', '搜索候选'], ['/api/sync/convergence', '收敛核对'],
   ['/api/sync/execute-additions', '执行新增'], ['/api/sync/execute-deletions', '执行删除'], ['/api/sync/backups/restore', '恢复备份'],
   ['/api/sync/plan', '生成写入计划'], ['/api/sync/write', '平台写入'], ['/api/sync/netease', '平台写入'],
@@ -246,6 +238,7 @@ async function handleApi(req, res, url) {
   const reply = (data) => sendJson(res, 200, { ok: true, data, warnings: [] });
   const route = `${req.method} ${url.pathname}`;
   switch (route) {
+    case 'POST /api/sync/mode': return reply(await saveProductSyncMode(await readJsonBody(req)));
     case 'POST /api/qq/check-health': {
       const health = await checkQQHealth();
       return reply({ ...health, ok: health.status === 'ready', accountLabel: health.uinMasked, songCount: health.trackCount, message: health.error });
@@ -347,6 +340,7 @@ async function handleApi(req, res, url) {
         generatedAt: result.generatedAt,
         mode: result.mode,
         counts: result.counts,
+        byTarget: result.byTarget,
         blocked: result.blocked,
         compatibility: result.compatibility,
       },
@@ -356,6 +350,7 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'GET' && url.pathname === '/api/sync/preview') {
     const result = await getProductSyncPreview({
+      target: url.searchParams.get('target') || '',
       previewId: url.searchParams.get('previewId') || '',
       bucket: url.searchParams.get('bucket') || 'all',
       cursor: url.searchParams.get('cursor') || 0,
@@ -431,6 +426,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/identity/review') {
     const body = await readJsonBody(req);
     const result = await reviewProductIdentityCandidates({
+      previewId: body.previewId,
       provider: body.provider, baseUrl: body.baseUrl, apiKey: body.apiKey, enableThinking: body.enableThinking,
       consent: body.consent,
       operationIds: body.operationIds,
@@ -448,6 +444,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/ai/identity/apply') {
     const body = await readJsonBody(req);
     const result = await applyProductIdentityAiSuggestions({
+      previewId: body.previewId,
       confirmText: body.confirmText,
       threshold: body.threshold,
       overwrite: body.overwrite,
@@ -607,6 +604,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/sync/execute-additions') {
     const body = await readJsonBody(req);
     const result = await executeProductSyncAdditions({
+      previewId: body.previewId,
       preferHighQuality: body.preferHighQuality,
       minimumScoreMargin: body.minimumScoreMargin,
       dryRun: body.dryRun,
@@ -760,67 +758,6 @@ async function handleApi(req, res, url) {
     });
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/apple/connect/start') {
-    const sourceUrl = await readSavedAppleSourceUrl();
-    const existing = await checkAppleMusicBrowserConnection({ sourceUrl });
-    if (existing.ready) {
-      const connected = await completeAppleBrowserConnection(existing);
-      return sendJson(res, 200, { ok: true, ...connected, state: await getState({ product: true }) });
-    }
-    await openAppleMusicBrowser(sourceUrl || '', { headless: false });
-    const status = await checkAppleMusicBrowserConnection({ sourceUrl });
-    return sendJson(res, 200, {
-      ok: true,
-      message: status.message,
-      status: publicAppleConnectionStatus(status),
-      state: await getState({ product: true }),
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/apple/connect/check') {
-    const sourceUrl = await readSavedAppleSourceUrl();
-    const status = await checkAppleMusicBrowserConnection({ sourceUrl });
-    if (!status.ready) {
-      return sendJson(res, 200, {
-        ok: true,
-        message: status.message,
-        status: publicAppleConnectionStatus(status),
-        state: await getState({ product: true }),
-      });
-    }
-
-    const connected = await completeAppleBrowserConnection(status);
-    return sendJson(res, 200, { ok: true, ...connected, state: await getState({ product: true }) });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/apple/browser/open') {
-    const body = await readJsonBody(req);
-    const browser = await openAppleMusicBrowser(body.url || '');
-    return sendJson(res, 200, {
-      ok: true,
-      message: 'Apple 登录窗口已打开。登录完成后回到这里点“抓取 Apple 页面”。',
-      browser,
-      state: await getState({ product: true }),
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/apple/browser/capture') {
-    const capture = await captureAppleMusicPage();
-    const apple = await importAppleRows(capture.tracks, capture.source || 'apple-browser', {
-      enrichStorefronts: true,
-    });
-    return sendJson(res, 200, {
-      ok: true,
-      message: `Apple 页面已抓取 ${apple.tracks.length} 首`,
-      capture: {
-        title: capture.title,
-        url: capture.url,
-        count: capture.count,
-      },
-      state: await getState({ product: true }),
-    });
-  }
-
   if (req.method === 'POST' && url.pathname === '/api/cookies') {
     const body = await readJsonBody(req);
     const state = await saveCookies({
@@ -833,36 +770,11 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'POST' && url.pathname === '/api/qq/qr/start') {
     const body = await readJsonBody(req);
-    let qr = null;
-    if (body.force !== true) {
-      const savedCookie = await fs.readFile(FILES.qqCookie, 'utf8').catch(() => '');
-      if (savedCookie.trim()) {
-        try {
-          await listQQPlaylists(savedCookie);
-          qr = {
-            done: true,
-            waiting: false,
-            code: 'credential_ready',
-            message: 'QQ 音乐登录状态仍然有效，已直接续用。',
-            capture: { cookie: savedCookie },
-          };
-        } catch {
-          // The provider API, not cookie shape, decides whether reauthentication is required.
-        }
-      }
-    }
-    if (!qr) qr = await startQQMusicQrLogin({ force: body.force === true });
-    if (qr.done && qr.capture?.cookie) {
-      try {
-        await listQQPlaylists(qr.capture.cookie);
-      } catch {
-        if (body.force !== true) qr = await startQQMusicQrLogin({ force: true });
-      }
-    }
-    let state = await getState({ product: true });
-    if (qr.done && qr.capture?.cookie) {
-      state = await saveCookies({ qqCookie: qr.capture.cookie });
-    }
+    const saved = body.force !== true && await ensureQQWriteCredential();
+    const qr = saved?.ok
+      ? { done: true, waiting: false, code: 'credential_ready', message: 'QQ 音乐登录状态仍然有效，已直接续用。' }
+      : await startQQMusicQrLogin();
+    const state = await getState({ product: true });
     return sendJson(res, 200, {
       ok: true,
       message: qr.message,
@@ -881,8 +793,12 @@ async function handleApi(req, res, url) {
     const status = await checkQQMusicQrLogin(body.key);
     let state = await getState({ product: true });
     if (status.done && status.capture?.cookie) {
+      let liked;
       try {
-        await listQQPlaylists(status.capture.cookie);
+        await verifyQQWriteAuth(status.capture.cookie);
+        const lists = await listQQPlaylists(status.capture.cookie);
+        liked = lists.find((item) => String(item.dirid) === '201' || item.isLiked);
+        if (!liked) throw new Error('未找到我喜欢歌单。');
       } catch {
         return sendJson(res, 200, {
           ok: true,
@@ -896,68 +812,14 @@ async function handleApi(req, res, url) {
           state,
         });
       }
+      await saveQQAuthSession({ ...status.capture, playlistName: liked.name, trackCount: liked.songCount });
       completeQQMusicQrLogin(body.key);
-      state = await saveCookies({ qqCookie: status.capture.cookie });
+      state = await getState({ product: true });
     }
     return sendJson(res, 200, {
       ok: true,
       message: status.message,
       status: publicQQConnectionStatus(status),
-      state,
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/qq/browser/open') {
-    const browser = await openQQMusicBrowser();
-    return sendJson(res, 200, {
-      ok: true,
-      message: '腾讯官方登录页已打开。可使用本机 QQ/微信快捷登录，完成后这里会自动继续。',
-      browser,
-      state: await getState({ product: true }),
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/qq/browser/check') {
-    const status = await checkQQMusicBrowserLogin();
-    let state = await getState({ product: true });
-    let qqCookie = null;
-    if (status.done && status.capture?.cookie) {
-      state = await saveCookies({ qqCookie: status.capture.cookie });
-      qqCookie = {
-        count: status.capture.count,
-        names: status.capture.names,
-        hasUin: status.capture.hasUin,
-        hasKey: status.capture.hasKey,
-        url: status.capture.url,
-      };
-    }
-    return sendJson(res, 200, {
-      ok: true,
-      message: status.message,
-      status: {
-        code: status.code,
-        message: status.message,
-        done: Boolean(status.done),
-        waiting: Boolean(status.waiting),
-      },
-      qqCookie,
-      state,
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/qq/browser/capture') {
-    const capture = await captureQQMusicCookies();
-    const state = await saveCookies({ qqCookie: capture.cookie });
-    return sendJson(res, 200, {
-      ok: true,
-      message: `QQ Cookie 已保存：${capture.count} 项`,
-      qqCookie: {
-        count: capture.count,
-        names: capture.names,
-        hasUin: capture.hasUin,
-        hasKey: capture.hasKey,
-        url: capture.url,
-      },
       state,
     });
   }
@@ -1717,48 +1579,6 @@ function httpError(status, message) {
   const error = new Error(message);
   error.httpStatus = status;
   return error;
-}
-
-async function readSavedAppleSourceUrl() {
-  try {
-    const snapshot = JSON.parse(await fs.readFile(FILES.appleJson, 'utf8'));
-    const source = String(snapshot?.source || '').trim();
-    return /^https:\/\/music\.apple\.com\//iu.test(source) ? source : '';
-  } catch {
-    return '';
-  }
-}
-
-async function completeAppleBrowserConnection(status) {
-  const capture = await captureAppleMusicPage({
-    playlistId: status.playlistId,
-    playlistType: status.playlistType,
-    sourceUrl: status.sourceUrl,
-  });
-  const apple = await importAppleRows(capture.tracks, capture.source || 'apple-browser', {
-    enrichStorefronts: true,
-  });
-  const connectedStatus = {
-    code: 'connected',
-    message: `Apple Music 已连接，读取 ${apple.tracks.length} 首喜爱歌曲。`,
-    done: true,
-    waiting: false,
-    count: apple.tracks.length,
-  };
-  return {
-    message: connectedStatus.message,
-    status: connectedStatus,
-  };
-}
-
-function publicAppleConnectionStatus(status = {}) {
-  return {
-    code: String(status.code || 'unknown'),
-    message: String(status.message || ''),
-    done: false,
-    waiting: Boolean(status.waiting),
-    count: 0,
-  };
 }
 
 function publicQQConnectionStatus(status = {}) {

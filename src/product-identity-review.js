@@ -1,18 +1,22 @@
 import { mirrorReviewDecisionKey } from './mirror-sync.js';
 
-const TARGETS = new Set(['qq', 'netease']);
+const TARGETS = new Set(['qq', 'apple', 'netease']);
 const ACTIONS = new Set(['keep', 'separate', 'needs_human']);
 const RELATIONS = new Set(['same_recording', 'same_song_different_version', 'different_song', 'uncertain']);
 
 export function buildProductIdentityReviewOperations(plan, options = {}) {
-  const targets = new Set(normalizeTargets(options.targets));
-  const requested = new Set(normalizeIds(options.operationIds));
+  const hasTargetsFilter = options.targets !== undefined;
+  const targets = new Set(hasTargetsFilter ? normalizeTargets(options.targets) : []);
+  if (hasTargetsFilter && !targets.size) return [];
+  const hasIdsFilter = options.operationIds !== undefined;
+  const requested = new Set(hasIdsFilter ? normalizeIds(options.operationIds) : []);
+  if (hasIdsFilter && !requested.size) return [];
   const limit = Math.min(50, Math.max(1, Number(options.limit || 12)));
   return (plan?.operations || [])
     .filter((operation) => operation?.action === 'review' && operation.status === 'needs_review')
     .filter((operation) => operation.sourceTrack && (operation.targetTrack || operation.candidateTrack))
-    .filter((operation) => !targets.size || targets.has(operation.targetPlatform))
-    .filter((operation) => !requested.size || requested.has(operation.id))
+    .filter((operation) => !hasTargetsFilter || targets.has(operation.targetPlatform))
+    .filter((operation) => !hasIdsFilter || requested.has(operation.id))
     .filter((operation) => options.refresh || !operation.aiReview)
     .slice(0, limit)
     .map((operation) => ({

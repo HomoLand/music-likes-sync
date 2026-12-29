@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { selectAppleFavoritePlaylist } from '../src/apple-edge.js';
+import { selectAppleFavoritePlaylist } from '../src/providers/apple.js';
 import { AuthSessionStore } from '../src/auth-session.js';
 
-describe('browser authentication sessions', () => {
+describe('HTTP authentication sessions', () => {
   it('keeps transient QR sessions platform-scoped and expires them in memory', () => {
     let now = Date.parse('2026-07-12T00:00:00.000Z');
     const store = new AuthSessionStore({

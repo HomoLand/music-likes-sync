@@ -255,6 +255,7 @@ describe('policy-driven sync state schema validation', () => {
     const malformed = fixtureSyncRunLog();
     malformed.runs[0].policy = 'unknown';
     malformed.runs[0].target = 'apple';
+    malformed.runs[0].action = 'remove';
     malformed.runs[0].dryRun = 'yes';
 
     const badReport = validateSyncRunLogState(malformed);
@@ -262,6 +263,26 @@ describe('policy-driven sync state schema validation', () => {
     assert.equal(badReport.errors.some((error) => error.path === '$.runs[0].policy'), true);
     assert.equal(badReport.errors.some((error) => error.path === '$.runs[0].target'), true);
     assert.equal(badReport.errors.some((error) => error.path === '$.runs[0].dryRun'), true);
+  });
+
+  it('allows Apple adds but never union deletes or leaked credentials', () => {
+    const snapshots = fixtureSyncSnapshots();
+    const preview = buildSyncPolicyPlan({ policy: 'union_convergence', platforms: ['qq', 'apple'], snapshots });
+    assert.equal(validateSyncPreviewState(preview).ok, true);
+    const run = fixtureSyncRunLog();
+    Object.assign(run.runs[0], { target: 'apple', policy: 'union_convergence' });
+    assert.equal(validateSyncRunLogState(run).ok, true);
+    const op = preview.operations[0];
+    for (const key of ['refresh_key', 'refresh_token', 'qqmusic_key', 'musickey', 'musicUserToken', 'music_user_token']) {
+      op[key] = 'fixture';
+      assert.equal(validateSyncPreviewState(preview).ok, false, key);
+      delete op[key];
+    }
+    Object.assign(op, { action: 'remove', status: 'blocked', destructive: true, targetPlatform: 'apple' });
+    assert.ok(validateSyncPreviewState(preview).errors.some((error) => /Union convergence/.test(error.message)));
+    preview.policy = 'managed_bidirectional';
+    op.status = 'needs_review';
+    assert.ok(validateSyncPreviewState(preview).errors.some((error) => /Apple Music/.test(error.message)));
   });
 
   it('blocks read-only executable mutations and summary drift', () => {

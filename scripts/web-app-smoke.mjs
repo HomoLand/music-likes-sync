@@ -160,8 +160,13 @@ try {
   });
   assert(realAdditionBlocked.ok === false, 'real additions should be blocked when QQ credential is missing');
 
+  const switchToMirror = await postJson('/api/sync/mode', { mode: 'canonical_mirror' });
+  assert(switchToMirror.ok, '/api/sync/mode should switch to canonical_mirror for deletion confirmation check');
+  const mirrorSyncCheck = await postJson('/api/sync/check', {});
+  assert(mirrorSyncCheck.ok && mirrorSyncCheck.data?.previewId, 'canonical_mirror /api/sync/check should return previewId');
+
   const mayDeletePreview = await fetchJson('/api/sync/preview?bucket=may_delete&limit=30');
-  const currentPreviewId = mayDeletePreview.data?.previewId || syncCheck.data.previewId;
+  const currentPreviewId = mayDeletePreview.data?.previewId || mirrorSyncCheck.data.previewId;
   const deleteIds = (mayDeletePreview.data?.items || []).map((item) => item.id).filter(Boolean);
   assert(deleteIds.length > 0, 'may_delete preview should contain target-only QQ track');
 
@@ -264,7 +269,7 @@ async function markReactAddCandidates(root) {
   const preview = JSON.parse(await fs.readFile(previewPath, 'utf8'));
   const markedIds = [];
   for (const operation of preview.operations || []) {
-    if (operation.action !== 'add') continue;
+    if (operation.action !== 'add' || operation.targetPlatform !== 'qq') continue;
     operation.status = 'needs_review';
     operation.resolvedTargetTrack = null;
     operation.targetTrack = null;

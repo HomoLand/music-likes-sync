@@ -54,7 +54,7 @@ try {
   assert(!JSON.stringify(appState.data).includes('dataDir'), '/api/app/state must not expose local paths');
   assert(appState.data?.validation?.live?.targets?.qq?.ok === true, '/api/app/state should report QQ credential ready when fixture cookie exists');
   assert(appState.data?.autoSync?.enabled === false, 'auto-sync should default to disabled');
-  assert(appState.data?.autoSync?.targets?.join(',') === 'qq', 'auto-sync should default to QQ single target');
+  assert(appState.data?.autoSync?.targets?.join(',') === 'qq,apple', 'auto-sync should default to bidirectional QQ + Apple targets');
 
   const progress = await getJson('/api/sync/progress');
   assert(progress.ok && progress.progress?.active === false, '/api/sync/progress should report idle initially');
@@ -107,12 +107,15 @@ try {
   assert(aiTestNoConsent.status >= 400 && aiTestNoConsent.body?.ok === false, 'AI provider test should require consent');
 
   const modes = await getJson('/api/sync/modes');
+  assert(modes.ok && modes.data?.modes?.some((mode) => mode.id === 'union_convergence'), '/api/sync/modes should include union_convergence');
   assert(modes.ok && modes.data?.modes?.some((mode) => mode.id === 'canonical_mirror'), '/api/sync/modes should include canonical_mirror');
+
+  // Switch explicitly to canonical_mirror to verify manual deletion confirmation guards
+  const switchedMode = await postJson('/api/sync/mode', { mode: 'canonical_mirror' });
+  assert(switchedMode.ok && switchedMode.data?.syncMode?.id === 'canonical_mirror', '/api/sync/mode should switch to canonical_mirror');
 
   // Sync check, preview, decisions
   const check = await postJson('/api/sync/check', {
-    policy: 'canonical_mirror',
-    targets: ['qq'],
     deletionPolicy: 'ask',
   });
   assert(check.ok && check.data?.previewId, '/api/sync/check should produce previewId');
@@ -225,8 +228,16 @@ async function seedMirrorFixtures(root) {
   await fs.mkdir(dataDir, { recursive: true });
   const fetchedAt = new Date().toISOString();
   await fs.writeFile(path.join(dataDir, 'qq.cookie'), 'uin=10001; qm_keyst=fixture', 'utf8');
+  await fs.writeFile(path.join(dataDir, 'apple.token'), 'fixture', 'utf8');
+  await fs.writeFile(path.join(dataDir, 'apple-health.json'), JSON.stringify({
+    status: 'ready',
+    checkedAt: fetchedAt,
+    storefront: 'us',
+    error: '',
+  }), 'utf8');
   await fs.writeFile(path.join(dataDir, 'apple.json'), JSON.stringify({
     platform: 'apple',
+    method: 'musickit-api',
     source: 'https://music.apple.com/cn/playlist/favorite-songs/pl.u-fixture',
     fetchedAt,
     skipped: false,

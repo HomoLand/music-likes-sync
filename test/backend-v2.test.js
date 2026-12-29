@@ -39,10 +39,12 @@ beforeEach(async () => {
   await writeJson(FILES.appleJson, snapshot('apple', [song]));
   await writeJson(FILES.qqJson, snapshot('qq', []));
   await writeJson(FILES.autoSync, settings());
+  await workflow.saveProductSyncMode({ mode: 'canonical_mirror' });
   await writeText(FILES.neteaseJson, '{invalid');
   writes = []; searches = 0; library = [];
   globalThis.fetch = async (url, init) => {
     const target = new URL(url);
+    if (target.pathname.includes('fcg_musiclist_getmyfav')) return json({ code: 0 });
     if (target.pathname.includes('musics.fcg')) return new Response('', { status: 503 });
     if (target.pathname.includes('fcg_music_add2songdir')) {
       writes.push([target.searchParams.get('midlist'), target.searchParams.get('typelist')]);
@@ -76,12 +78,184 @@ test('idempotent product migration isolates malformed NetEase and preserves hist
   await ensureSingleTargetQQMigration();
   assert.deepEqual(await read(FILES.syncPolicy), first);
   assert.deepEqual(first.participants, ['apple', 'qq']);
-  assert.equal(first.policy, 'canonical_mirror');
-  assert.deepEqual((await read(FILES.autoSync)).targets, ['qq']);
+  assert.equal(first.policy, 'union_convergence');
+  assert.deepEqual((await read(FILES.autoSync)).targets, ['qq', 'apple']);
   assert.equal(await read(FILES.syncPreview), null);
   for (const file of history) { assert.equal(await fs.readFile(file, 'utf8'), 'historical'); await fs.unlink(file); }
   assert.equal((await getProductAppState()).platforms.length, 2);
   execFileSync(process.execPath, ['./scripts/check-state.mjs'], { env: process.env });
+});
+
+const extra = { id: '320', title: 'Slow River', artist: 'Other', album: 'Land', durationMs: 248000 };
+async function unionFixture(apple, qq) {
+  await workflow.saveProductSyncMode({ policy: 'union_convergence' });
+  await writeText(FILES.appleToken, 'fixture');
+  await writeJson(FILES.appleHealth, { status: 'ready', storefront: 'us' });
+  await writeJson(FILES.appleJson, { ...snapshot('apple', apple), source: 'https://music.apple.com/library/playlist/p.1', method: 'musickit-api', playlistId: 'p.1' });
+  await writeJson(FILES.qqJson, snapshot('qq', qq));
+  return generateProductSyncPreview({ policy: 'canonical_mirror' });
+}
+
+test('union QQ-only writes remain verified with an idle Apple target; filter precedes pagination', async () => {
+  const preview = await unionFixture([song, extra], [extra]);
+  assert.equal(preview.mode, 'union_convergence');
+  assert.equal(preview.plan.summary.remove, 0);
+  await resolveProductSyncAdditions();
+  const exec = await executeProductSyncAdditions({ dryRun: false, resolve: false, previewId: preview.previewId });
+  assert.equal(exec.status, 'completed');
+  assert.equal(exec.targets.apple.status, 'skipped');
+  assert.equal(exec.addResult.verified, true);
+  assert.equal(exec.addResult.added, 1);
+  assert.deepEqual(exec.convergence.refreshedTargets, ['qq']);
+  await unionFixture([song], [song, extra]);
+  const page = await getProductSyncPreview({ target: 'apple', limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.items[0].targetPlatform, 'apple');
+  assert.equal(page.byTarget.qq.will_keep, 1);
+  assert.equal(page.byTarget.apple.needs_confirmation, 1);
+});
+
+test('union auto-sync refreshes each provider once, and never checks Apple in the QQ result', async () => {
+  await unionFixture([song], [song]);
+  await writeJson(FILES.autoSync, { ...settings(), refreshApple: true, refreshTargets: true });
+  const calls = [];
+  const { run } = await runProductAutoSync({ trigger: 'scheduled' }, {
+    refreshAppleSnapshot: async () => { calls.push('apple'); return read(FILES.appleJson); },
+    refreshTargetSnapshots: async (options) => { calls.push(options); return { qq: await read(FILES.qqJson) }; },
+  });
+  assert.deepEqual(calls, ['apple', { qq: true, netease: false, refreshBrowserCredential: true }]);
+  assert.equal(run.status, 'completed', run.message);
+  assert.deepEqual(run.targets, ['qq', 'apple']);
+});
+
+test('Apple token changes never inherit an unverified storefront', async () => {
+  const playlists = () => json({ data: [] });
+  const verified = await workflow.updateAppleToken('fixture', { fetchImpl: async (url) =>
+    String(url).includes('/storefront') ? json({ data: [{ id: 'JP' }] }) : playlists() });
+  assert.equal(verified.storefront, 'jp');
+  const unknown = await workflow.updateAppleToken('fixture', { fetchImpl: async () => playlists() });
+  assert.equal(unknown.storefront, '');
+  assert.equal((await workflow.updateAppleToken(null)).storefront, '');
+});
+
+test('Apple 202 survives a stale first refresh, suppresses auto resubmission, and expires after ten minutes', async () => {
+  await unionFixture([song], [song, extra]);
+  let submissions = 0, refreshes = 0;
+  globalThis.fetch = async (value, init) => {
+    const url = new URL(value);
+    if (url.pathname.endsWith('/favorites') && init.method === 'POST') {
+      submissions++;
+      assert.equal(url.searchParams.get('ids[songs]'), '999');
+      return new Response(null, { status: 202 });
+    }
+    if (url.pathname.endsWith('/playlists')) {
+      refreshes++;
+      return json({ data: [{ id: 'p.1', attributes: { name: 'Favorite Songs' } }] });
+    }
+    if (url.pathname.endsWith('/tracks')) return json({ data: [{ id: song.id, attributes: { name: song.title, artistName: song.artist, durationInMillis: song.durationMs } }] });
+    throw new Error('Unexpected request');
+  };
+  const run = () => runProductAutoSync({ trigger: 'scheduled', appleSettleDelayMs: 0 }, {
+    searchTracks: async (_, { target }) => [normalizeTrack({ ...extra, id: '999' }, target)],
+  });
+  const first = await run();
+  assert.equal(first.run.status, 'completed', first.run.message);
+  assert.equal(first.run.additions.succeeded, 1);
+  assert.equal(first.run.additions.failed, 0);
+  assert.equal(refreshes, 1);
+  const page = await getProductSyncPreview({ target: 'apple' });
+  assert.equal(page.items[0].status, 'pending_verification');
+  assert.equal(page.counts.will_add, 0);
+  const second = await run();
+  assert.equal(second.run.additions.requested, 0);
+  assert.equal(submissions, 1);
+  const state = await read(FILES.syncAddState);
+  const saved = Object.values(state.items).find((item) => item.target === 'apple');
+  assert.equal(saved.storefront, 'us');
+  assert.ok(saved.acceptedAt);
+  saved.acceptedAt = new Date(Date.now() - 601000).toISOString();
+  await writeJson(FILES.syncAddState, state);
+  assert.equal((await generateProductSyncPreview()).counts.will_add, 1);
+  await writeJson(FILES.appleHealth, { status: 'ready', storefront: 'jp' });
+  await assert.rejects(executeProductSyncAdditions({ target: 'apple', dryRun: false }), { httpStatus: 409 });
+  assert.equal((await generateProductSyncPreview()).counts.will_add, 0);
+});
+
+test('union separate persists across regeneration and excludes both rejected provider ids', async () => {
+  const a = { id: '101', title: 'Night Drive', artist: 'Alice', durationMs: 180000 };
+  const b = { id: '202', title: 'Night Drive Acoustic', artist: 'Alice', durationMs: 190000 };
+  const before = await unionFixture([a], [b]);
+  const review = before.plan.operations.find((op) => op.action === 'review');
+  assert.ok(review);
+  const decision = await workflow.saveProductIdentityDecision({ previewId: before.previewId, operationId: review.id, action: 'separate' });
+  assert.notEqual(decision.previewId, before.previewId);
+  assert.equal(decision.resolutionOperationIds.length, 2);
+  const rebuilt = await generateProductSyncPreview();
+  assert.ok(rebuilt.plan.operations.every((op) => op.manualDecision?.action === 'separate' && op.action === 'add'));
+  await resolveProductSyncAdditions({ searchTracks: async (_, { target }) => {
+    const source = target === 'apple' ? b : a;
+    return [normalizeTrack({ ...source, id: target === 'apple' ? a.id : b.id }, target),
+      normalizeTrack({ ...source, id: '303' }, target)];
+  } });
+  const after = await getProductSyncPreview();
+  assert.equal(after.counts.will_add, 2);
+  assert.deepEqual(after.items.map((op) => op.resolvedTarget.id), ['303', '303']);
+  assert.equal((await generateProductSyncPreview()).counts.will_add, 2);
+});
+
+test('manual QQ account or login type switch detaches stale refresh metadata', async () => {
+  for (const next of ['uin=88; qm_keyst=fixture', `${cookie}; login_type=2`]) {
+    await workflow.saveQQAuthSession({ cookie, authMeta: { musicid: 12345678, loginType: 1, refresh_key: 'fixture' } });
+    await workflow.saveCookies({ qqCookie: next });
+    assert.equal(await read(FILES.qqAuth), null);
+    assert.equal(await read(FILES.qqHealth), null);
+  }
+});
+
+test('QQ health renews only on business expiry, not on outages or ordinary snapshot reads', async () => {
+  await workflow.saveQQAuthSession({ cookie, authMeta: { musicid: 12345678, loginType: 1, refresh_key: 'fixture' } });
+  let probes = 0, rotations = 0;
+  const options = { fetchImpl: async (url, init) => {
+    if (String(url).includes('getmyfav')) return json({ code: ++probes === 1 ? 1000 : 0 });
+    if (JSON.parse(init.body).req_0) return json({ req_0: { data: { v_playlist: [{ dirId: 201, songNum: 1 }] } } });
+    rotations++;
+    return json({ code: 0, req: { code: 0, data: { musicid: 12345678, musickey: 'fixture', refresh_key: 'rotated' } } });
+  } };
+  assert.equal((await workflow.ensureQQWriteCredential(options)).ok, true);
+  assert.equal((await read(FILES.qqAuth)).refresh_key, 'rotated');
+  assert.equal(rotations, 1);
+  assert.equal(probes, 2);
+  await assert.rejects(workflow.checkQQHealth({ fetchImpl: async () => new Response(null, { status: 503 }) }), { httpStatus: 502 });
+  assert.equal((await read(FILES.qqHealth)).status, 'ready');
+  await writeJson(FILES.qqHealth, { status: 'expired' });
+  await workflow.fetchPlatformSnapshots({ netease: false });
+  assert.equal((await read(FILES.qqHealth)).status, 'expired');
+});
+
+test('union rejects empty or imported snapshots before writes, protects existing target ids', async () => {
+  await unionFixture([song], []);
+  await assert.rejects(executeProductSyncAdditions({ dryRun: false }), { httpStatus: 409 });
+  await unionFixture([song], [extra]);
+  await writeJson(FILES.appleJson, snapshot('apple', [song]));
+  await assert.rejects(executeProductSyncAdditions({ dryRun: false }), { httpStatus: 409 });
+  await resolveProductSyncAdditions({ searchTracks: async (_, { target }) => [normalizeTrack(target === 'apple'
+    ? { ...extra, id: song.id } : { ...song, id: extra.id }, target)] });
+  assert.equal((await getProductSyncPreview()).counts.will_add, 0);
+  assert.deepEqual(writes, []);
+});
+
+test('second target failure preserves the first target write and refreshes its snapshot', async () => {
+  await unionFixture([song], [extra]);
+  await resolveProductSyncAdditions({ searchTracks: async (_, { target }) => [normalizeTrack(target === 'apple'
+    ? { ...extra, id: '999' } : { ...song, id: '2020', mid: 'premium', songType: 7 }, target)] });
+  const base = globalThis.fetch;
+  globalThis.fetch = async (url, init) => String(url).includes('/favorites') ? new Response(null, { status: 503 }) : base(url, init);
+  const result = await executeProductSyncAdditions({ dryRun: false, resolve: false });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.addResult.added, 1);
+  assert.equal(result.targets.apple.status, 'failed');
+  assert.deepEqual(result.convergence.refreshedTargets, ['qq']);
+  assert.equal((await read(FILES.qqJson)).tracks[0].mid, 'premium');
 });
 
 test('QQ three-state quality and ranked tiers, including legacy rows and grouped child identity', async () => {
@@ -496,4 +670,102 @@ test('Apple HTTP partial invalid rows reject snapshot overwrite', async () => {
   await workflow.updateAppleToken('mock-mut-partial');
   await assert.rejects(workflow.refreshAppleSnapshotForAutoSync());
   assert.deepEqual(await read(FILES.appleJson), prev);
+});
+
+test('V3 audit regressions: stale preview invalidation, CSV-to-HTTP Apple upgrade, manual QQ silent renewal, AI scope & storefront state', async () => {
+  const { buildProductAddReviewItems } = await import('../src/product-add-review.js');
+
+  // 1. Account switch & snapshot change invalidate stale preview
+  await workflow.saveProductSyncMode({ mode: 'union_convergence' });
+  await writeJson(FILES.appleJson, { ...snapshot('apple', [song]), method: 'musickit-api' });
+  await writeJson(FILES.qqJson, snapshot('qq', [{ id: 'q-extra', mid: 'mid-extra', title: 'Car Song', artist: 'Driver', durationMs: 200000 }]));
+  const preview = await generateProductSyncPreview();
+  assert.ok(preview.previewId);
+  await workflow.saveCookies({ qqCookie: 'uin=99999999; qm_keyst=fixture' });
+  assert.equal(await read(FILES.syncPreview), null);
+
+  // Re-generate preview, then snapshot change clears it
+  await workflow.saveCookies({ qqCookie: cookie });
+  await generateProductSyncPreview();
+  assert.ok(await read(FILES.syncPreview));
+  await workflow.importAppleContent('Title,Artist\nImported Song,Artist\n', 'favorites.csv');
+  assert.equal(await read(FILES.syncPreview), null);
+
+  // 2. Manual CSV import can upgrade to pure-HTTP Apple snapshot without apple_capture_source_changed
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    if (href.includes('/v1/me/storefront')) return json({ data: [{ id: 'us' }] });
+    if (href.includes('/playlists?limit=')) {
+      return json({ data: [{ id: 'p.fav', attributes: { name: 'Favorite Songs' }, relationships: { catalog: { data: [{ id: 'pl.u-fav' }] } } }] });
+    }
+    if (href.includes('/playlists/p.fav/tracks')) {
+      return json({ data: [{ id: 'a1', attributes: { name: 'Orbit', artistName: 'Fixture', albumName: 'Nova', durationInMillis: 180000 } }], meta: { total: 1 } });
+    }
+    return baseFetch(url, init);
+  };
+  await workflow.updateAppleToken('mock-mut-upgrade');
+  const upgraded = await workflow.refreshAppleSnapshotForAutoSync();
+  assert.equal(upgraded.method, 'musickit-api');
+  assert.equal(upgraded.tracks.length, 1);
+  const appState = await getProductAppState();
+  assert.equal(appState.platforms.find((p) => p.platform === 'apple')?.storefront, 'us');
+
+  // 3. Manual QQ write triggers silent refresh when health is expired
+  await workflow.saveProductSyncMode({ mode: 'canonical_mirror' });
+  await writeJson(FILES.qqJson, snapshot('qq', []));
+  await writeJson(FILES.qqHealth, { status: 'expired', checkedAt: new Date().toISOString(), uinMasked: '12****78', error: 'expired' });
+  await writeJson(FILES.qqAuth, { loginType: 1, musicid: 12345678, str_musicid: '12345678', refresh_key: 'old-refresh' });
+  let renewed = false;
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    if (href.includes('fcg_musiclist_getmyfav')) {
+      const hasNew = String(init?.headers?.cookie || '').includes('renewed-key');
+      return json({ code: hasNew ? 0 : 1000 });
+    }
+    if (href.includes('musicu.fcg') && init?.body?.includes('music.login.LoginServer')) {
+      renewed = true;
+      return json({ code: 0, req: { code: 0, data: { musicid: 12345678, str_musicid: '12345678', musickey: 'renewed-key', refresh_key: 'new-refresh' } } });
+    }
+    return baseFetch(url, init);
+  };
+  const mirrorPreview = await generateProductSyncPreview();
+  await resolveProductSyncAdditions();
+  const manualWrite = await executeProductSyncAdditions({ dryRun: false, resolve: false, previewId: mirrorPreview.previewId });
+  assert.equal(renewed, true);
+  assert.equal(manualWrite.status, 'completed');
+  assert.equal(manualWrite.addResult.added, 1);
+
+  // 4. AI review respects targets: ['apple'] and never widens empty explicit filters
+  const mockPlan = {
+    operations: [
+      { id: 'op-qq', action: 'add', status: 'needs_review', targetPlatform: 'qq', sourceTrack: song, candidateTrack: { id: 'c1', title: 'Orbit', artist: 'Fixture' } },
+      { id: 'op-apple', action: 'add', status: 'needs_review', targetPlatform: 'apple', sourceTrack: song, candidateTrack: { id: 'c2', title: 'Orbit', artist: 'Fixture' } },
+    ],
+  };
+  assert.deepEqual(buildProductAddReviewItems(mockPlan, { targets: ['apple'] }).map((i) => i.decisionKey), ['op-apple']);
+  assert.deepEqual(buildProductAddReviewItems(mockPlan, { operationIds: [] }), []);
+  assert.deepEqual(buildProductAddReviewItems(mockPlan, { targets: [] }), []);
+
+  // 5. Identity review also honors explicit empty filters & targets: ['apple'], and switching empty QQ playlist invalidates preview
+  const { buildProductIdentityReviewOperations } = await import('../src/product-identity-review.js');
+  const mockIdPlan = {
+    operations: [
+      { id: 'rev-qq', action: 'review', status: 'needs_review', targetPlatform: 'qq', sourceTrack: song, targetTrack: { id: 'q1', title: 'Orbit', artist: 'Fixture' } },
+    ],
+  };
+  assert.deepEqual(buildProductIdentityReviewOperations(mockIdPlan, { targets: ['apple'] }), []);
+  assert.deepEqual(buildProductIdentityReviewOperations(mockIdPlan, { operationIds: [] }), []);
+  assert.deepEqual(buildProductIdentityReviewOperations(mockIdPlan, { targets: [] }), []);
+  await writeJson(FILES.qqJson, { ...snapshot('qq', []), playlistId: '201' });
+  await generateProductSyncPreview();
+  assert.ok(await read(FILES.syncPreview));
+  globalThis.fetch = async (url, init) => {
+    const payload = init?.body ? JSON.parse(init.body) : {};
+    if (payload.req_0?.method === 'GetPlaylistByUin') return json({ req_0: { data: { v_playlist: [{ dirId: 202, tid: 1000, dirName: 'Other' }] } } });
+    if (payload.req_0?.method === 'uniform_get_Dissinfo') return json({ req_0: { data: { songlist: [], hasmore: 0 } } });
+    return baseFetch(url, init);
+  };
+  await workflow.fetchPlatformSnapshots({ netease: false, qqPlaylistId: '202' });
+  assert.equal(await read(FILES.syncPreview), null);
 });

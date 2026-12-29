@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 const CONFIRM_PREFIX = 'REMOVE ';
 
 export async function executeMirrorSyncPlan(plan, options = {}) {
-  validatePlan(plan);
+  validatePlan(plan, options);
   const dryRun = options.dryRun !== false;
   const selectedOperations = selectOperations(plan.operations || [], {
     operationIds: options.operationIds,
@@ -96,16 +96,16 @@ export async function executeMirrorSyncPlan(plan, options = {}) {
       batchSize: options.batchSize,
     })
     : emptyMutationResult();
-  const status = mirrorMutationStatus({
-    addResult,
-    removeResult,
-  });
+  const pendingVerification = plan.target.platform === 'apple' && addResult.accepted > 0 && addResult.verified === false;
+  const status = pendingVerification && !addResult.missingIds?.length && !addResult.error
+    ? 'completed' : mirrorMutationStatus({ addResult, removeResult });
 
   return {
     ...preview,
     status,
     dryRun: false,
-    addResult,
+    ...(pendingVerification ? { pendingVerification: true } : {}),
+    addResult: pendingVerification ? { ...addResult, pendingVerification } : addResult,
     removeResult,
     blocked: buildBlockedSummary(blockedAdds, blockedRemoves, reviewOperations),
   };
@@ -127,7 +127,7 @@ export function expectedMirrorRemoveConfirmation(target) {
 }
 
 export function buildMirrorRunIdentity(plan, options = {}) {
-  validatePlan(plan);
+  validatePlan(plan, options);
   const selectedOperations = Array.isArray(options.selectedOperations)
     ? options.selectedOperations
     : selectOperations(plan.operations || [], {
@@ -181,12 +181,16 @@ export function buildMirrorRunIdentity(plan, options = {}) {
   };
 }
 
-function validatePlan(plan) {
+function validatePlan(plan, options) {
   if (!plan || plan.mode !== 'source_of_truth_mirror') {
     throw new Error('缺少 Apple 可信源镜像计划。');
   }
   const target = plan.target?.platform || '';
-  if (target !== 'qq' && target !== 'netease') {
+  if (plan.operations?.some((op) => op.action === 'remove' && [target, op.targetPlatform, op.targetTrack?.platform].includes('apple'))
+    || (target === 'apple' && options.actions?.some((action) => String(action).trim() === 'remove'))) {
+    throw new Error('不支持从 Apple Music 删除歌曲。');
+  }
+  if (target !== 'apple' && target !== 'qq' && target !== 'netease') {
     throw new Error('镜像执行目前只支持 QQ 音乐或网易云。');
   }
 }

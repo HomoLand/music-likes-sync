@@ -2,7 +2,7 @@ export type PlatformKey = 'apple' | 'qq';
 
 export type PlatformStatus = 'connected' | 'expired' | 'needs_attention' | 'not_connected';
 
-export type SyncModeId = 'canonical_mirror';
+export type SyncModeId = 'union_convergence' | 'canonical_mirror';
 
 export type PreviewBucketId =
   | 'needs_confirmation'
@@ -58,6 +58,7 @@ export interface PlatformSummary {
   tokenExpiresAt?: string;
   tokenSource?: string;
   statusMessage?: string;
+  storefront?: string;
   qualitySummary?: QualitySummary | null;
 }
 
@@ -121,6 +122,7 @@ export interface AppStateSummary {
     previewId?: string;
     generatedAt?: string;
     buckets: PreviewBucketSummary[];
+    byTarget?: Partial<Record<PlatformKey, Record<string, number>>>;
     nextAction: string;
   };
   autoSync: AutoSyncSummary;
@@ -155,15 +157,15 @@ export interface ConnectionActionResult {
   message: string;
 }
 
-export interface BrowserConnectionStatus extends ConnectionActionResult {
+export interface ConnectionPollStatus extends ConnectionActionResult {
   code: string;
   done: boolean;
   waiting: boolean;
   count?: number;
 }
 
-export interface AppleConnectionResult extends ConnectionActionResult {
-  status: BrowserConnectionStatus;
+export interface SyncModeResult extends ConnectionActionResult {
+  mode: SyncModeId;
 }
 
 export interface AppleTokenResult extends ConnectionActionResult {
@@ -174,13 +176,8 @@ export interface AppleTokenResult extends ConnectionActionResult {
   source?: string;
 }
 
-export interface QQBrowserLoginResult extends ConnectionActionResult {
-  status?: BrowserConnectionStatus;
-  credential?: {
-    fieldCount: number;
-    hasAccount: boolean;
-    writeReady: boolean;
-  } | null;
+export interface QQQrCheckResult extends ConnectionActionResult {
+  status?: ConnectionPollStatus;
 }
 
 export interface QQQrSession extends ConnectionActionResult {
@@ -190,7 +187,7 @@ export interface QQQrSession extends ConnectionActionResult {
     wechat?: string;
   };
   expiresAt: string;
-  status: BrowserConnectionStatus;
+  status: ConnectionPollStatus;
 }
 
 export interface QQHealthResult extends ConnectionActionResult {
@@ -344,7 +341,9 @@ export interface SyncPreviewDetails {
   generatedAt?: string;
   mode: SyncModeId;
   bucket: PreviewBucketId | 'all';
+  target?: PlatformKey | '';
   buckets: PreviewBucketSummary[];
+  byTarget?: Partial<Record<PlatformKey, Record<string, number>>>;
   total: number;
   nextCursor?: string | null;
   items: PreviewTrackItem[];

@@ -17,6 +17,7 @@ import type {
   AdditionDecisionAction,
   AppStateSummary,
   IdentityDecisionAction,
+  PlatformKey,
   PreviewBucketId,
   PreviewTrackItem,
   ReviewTabId,
@@ -29,8 +30,10 @@ import { PreviewBucketTabs } from '../components/PreviewBucketTabs';
 import { QualityAuditView } from '../components/QualityAuditView';
 import { type AuditionPlaybackState, VersionAuditionPanel } from '../components/VersionAuditionPanel';
 import {
+  directionLabel,
   formatCount,
   inferTrackQualityTier,
+  platformLabel,
   scoreTone,
   translateCode,
 } from '../utils/format';
@@ -38,12 +41,14 @@ import {
 interface ReviewQueueScreenProps {
   activeTab: ReviewTabId;
   appState: AppStateSummary | null;
+  directionFilter: '' | PlatformKey;
   previewDetails: SyncPreviewDetails | null;
   loadedLimit: number;
   syncBusy: boolean;
   syncMessage: string;
   syncError: string;
   onChangeTab: (tab: ReviewTabId) => void;
+  onChangeDirectionFilter: (target: '' | PlatformKey) => void;
   onLoadMore: () => void;
   onRunCheck: () => void;
   onResolveAdditions: (operationIds?: string[], refresh?: boolean) => void;
@@ -62,12 +67,14 @@ const EMPTY_PREVIEW_ITEMS: PreviewTrackItem[] = [];
 export function ReviewQueueScreen({
   activeTab,
   appState,
+  directionFilter,
   previewDetails,
   loadedLimit,
   syncBusy,
   syncMessage,
   syncError,
   onChangeTab,
+  onChangeDirectionFilter,
   onLoadMore,
   onRunCheck,
   onResolveAdditions,
@@ -87,13 +94,27 @@ export function ReviewQueueScreen({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [qualityAlertCount, setQualityAlertCount] = useState<number | undefined>(undefined);
 
+  const isBidirectional = appState?.currentMode === 'union_convergence';
   const buckets = previewDetails?.buckets.length
     ? previewDetails.buckets
     : (appState?.preview.buckets || []);
+  const byTarget = previewDetails?.byTarget || appState?.preview.byTarget;
+  const mayDeleteCount = buckets.find((b) => b.id === 'may_delete')?.count || 0;
+  const needsConfirmCount = buckets.find((b) => b.id === 'needs_confirmation')?.count || 0;
   const items = previewDetails?.items ?? EMPTY_PREVIEW_ITEMS;
   const previewId = previewDetails?.previewId || '';
   const totalInBucket = previewDetails?.total ?? items.length;
   const isQualityTab = activeTab === 'quality_audit';
+  const showDirectionFilters = isBidirectional && (
+    activeTab === 'will_add' || activeTab === 'needs_confirmation' || activeTab === 'not_found'
+  );
+
+  // Gracefully leave may_delete when hidden in union_convergence with 0 deletions
+  useEffect(() => {
+    if (isBidirectional && mayDeleteCount === 0 && activeTab === 'may_delete') {
+      onChangeTab(needsConfirmCount > 0 ? 'needs_confirmation' : 'will_add');
+    }
+  }, [isBidirectional, mayDeleteCount, activeTab, needsConfirmCount, onChangeTab]);
 
   const selectedItem = useMemo(
     () => items.find((item) => item.id === selectedId) || items[0] || null,
@@ -151,12 +172,25 @@ export function ReviewQueueScreen({
 
   const aiConfigured = Boolean(appState?.aiConfigured);
   const hasMore = Boolean(previewDetails?.nextCursor) || items.length < totalInBucket;
+  const executeAdditionsLabel = directionFilter === 'apple'
+    ? '同步待补齐到 Apple Music'
+    : directionFilter === 'qq'
+      ? '同步待补齐到 QQ 音乐'
+      : isBidirectional
+        ? '执行双向全部新增'
+        : '同步全部新增到 QQ 音乐';
+  const directionCount = (target: PlatformKey): number | undefined => {
+    if (activeTab === 'quality_audit' || !byTarget?.[target]) return undefined;
+    const raw = byTarget[target]?.[activeTab];
+    return typeof raw === 'number' ? raw : undefined;
+  };
 
   return (
     <section className="review-screen" data-testid="react-review-screen">
       <PreviewBucketTabs
         activeTab={activeTab}
         buckets={buckets}
+        isBidirectional={isBidirectional}
         onChange={onChangeTab}
         qualityAlertCount={qualityAlertCount}
       />
@@ -168,6 +202,28 @@ export function ReviewQueueScreen({
         />
       ) : (
         <>
+          {showDirectionFilters ? (
+            <div className="direction-filter-bar" role="group" aria-label="按同步方向筛选">
+              {([
+                { id: '' as const, label: '全部方向', count: undefined },
+                { id: 'qq' as const, label: 'Apple → QQ', count: directionCount('qq') },
+                { id: 'apple' as const, label: 'QQ → Apple', count: directionCount('apple') },
+              ]).map((opt) => (
+                <button
+                  aria-pressed={directionFilter === opt.id}
+                  className={directionFilter === opt.id ? 'direction-filter-pill active' : 'direction-filter-pill'}
+                  data-testid={`direction-filter-${opt.id || 'all'}`}
+                  key={opt.id || 'all'}
+                  onClick={() => onChangeDirectionFilter(opt.id)}
+                  type="button"
+                >
+                  <span>{opt.label}</span>
+                  {typeof opt.count === 'number' ? <strong>{formatCount(opt.count)}</strong> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
           {/* In-flow Contextual Action Toolbar (never floating, never occludes content!) */}
           <div className="review-toolbar">
             <div className="review-toolbar-left">
@@ -181,7 +237,7 @@ export function ReviewQueueScreen({
                     type="button"
                   >
                     <Play size={15} fill="currentColor" />
-                    同步全部新增到 QQ 音乐
+                    {executeAdditionsLabel}
                   </button>
                   <button
                     className="ghost-button"
@@ -209,9 +265,12 @@ export function ReviewQueueScreen({
                   <button
                     className="ghost-button"
                     data-testid="react-ai-review-additions"
-                    disabled={syncBusy || !aiConfigured || !items.length}
-                    onClick={() => onReviewWithAi(items.filter((i) => !i.aiReview).map((i) => i.id))}
-                    title={aiConfigured ? '使用已配置的 AI 模型复核当前页灰区曲目' : '请先在「自动化与设置」中配置 AI 模型'}
+                    disabled={syncBusy || !aiConfigured || !items.some((i) => !i.aiReview)}
+                    onClick={() => {
+                      const unreviewed = items.filter((i) => !i.aiReview).map((i) => i.id);
+                      if (unreviewed.length) onReviewWithAi(unreviewed);
+                    }}
+                    title={aiConfigured ? '使用已配置的 AI 模型复核当前页未复核的灰区曲目' : '请先在「自动化与设置」中配置 AI 模型'}
                     type="button"
                   >
                     <Bot size={15} />
@@ -387,8 +446,10 @@ function ReviewTrackRow({
   onApplyTombstoneDecision: (input: { tombstoneKey: string; operationId?: string; action: TombstoneAction }) => void;
   onResolveOne: (operationId: string, retry: boolean) => void;
 }) {
-  const qqTrack = item.resolvedTarget || item.candidateTarget || item.targetTrack;
-  const tier = qqTrack ? inferTrackQualityTier(qqTrack) : undefined;
+  const targetPlatform: PlatformKey = item.targetPlatforms[0] || (item.sourcePlatforms[0] === 'qq' ? 'apple' : 'qq');
+  const targetShort = targetPlatform === 'apple' ? 'Apple' : 'QQ';
+  const targetTrack = item.resolvedTarget || item.candidateTarget || item.targetTrack;
+  const tier = targetTrack && targetPlatform === 'qq' ? inferTrackQualityTier(targetTrack) : undefined;
   const isDeleteTab = activeTab === 'may_delete';
   const scorePct = typeof item.score === 'number' ? Math.round(item.score * 100) : null;
   const reasonLabel = item.blockedReason
@@ -421,18 +482,27 @@ function ReviewTrackRow({
 
       <div className="review-row-main">
         <div className="review-row-source">
-          <strong>{item.title}</strong>
+          <div className="review-row-title-line">
+            <strong>{item.title}</strong>
+            <span className={`direction-badge ${targetPlatform === 'apple' ? 'to-apple' : 'to-qq'}`}>
+              {directionLabel(targetPlatform)}
+            </span>
+          </div>
           <span>{item.artist}{item.album ? ` · ${item.album}` : ''}</span>
         </div>
 
         <div className="review-row-target">
-          {qqTrack ? (
+          {targetTrack ? (
             <>
-              <span className="target-name">QQ：{qqTrack.title}</span>
-              <QualityBadge tier={tier} track={qqTrack} />
+              <span className="target-name">{targetShort}：{targetTrack.title}</span>
+              {targetPlatform === 'qq' ? <QualityBadge tier={tier} track={targetTrack} /> : null}
             </>
           ) : (
-            <span className="target-missing">{item.status === 'not_found' ? '暂未找到 QQ 版权曲目' : '待检索 QQ 候选'}</span>
+            <span className="target-missing">
+              {item.status === 'not_found'
+                ? `暂未找到 ${platformLabel(targetPlatform)} 对应曲目`
+                : `待检索 ${targetShort} 候选`}
+            </span>
           )}
           {scorePct !== null ? (
             <span className={`score-badge ${scoreTone(item.score)}`}>{scorePct}%</span>
@@ -496,7 +566,7 @@ function ReviewTrackRow({
               重找替换
             </button>
           </>
-        ) : !qqTrack ? (
+        ) : !targetTrack ? (
           <>
             <button
               className="row-btn primary"

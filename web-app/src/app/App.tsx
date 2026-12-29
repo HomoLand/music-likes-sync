@@ -2,6 +2,7 @@ import { Headphones, LoaderCircle, RefreshCcw, ShieldCheck } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
+  ApiRequestError,
   applyAdditionDecision,
   applyIdentityDecision,
   applyTombstoneDecision,
@@ -22,6 +23,7 @@ import type {
   AdditionDecisionAction,
   AppStateSummary,
   IdentityDecisionAction,
+  PlatformKey,
   PreviewBucketId,
   ReviewTabId,
   SyncPreviewDetails,
@@ -70,6 +72,7 @@ export function App() {
   const [loadError, setLoadError] = useState('');
 
   const [reviewTab, setReviewTab] = useState<ReviewTabId>('needs_confirmation');
+  const [directionFilter, setDirectionFilter] = useState<'' | PlatformKey>('');
   const [previewDetails, setPreviewDetails] = useState<SyncPreviewDetails | null>(null);
   const [loadedLimit, setLoadedLimit] = useState(PAGE_STEP);
 
@@ -83,11 +86,16 @@ export function App() {
   const [auditionPlayback, setAuditionPlayback] = useState<AuditionPlaybackState | null>(null);
 
   const activeBucketRef = useRef<PreviewBucketId>('needs_confirmation');
+  const directionFilterRef = useRef<'' | PlatformKey>('');
   const loadedLimitRef = useRef(PAGE_STEP);
 
   useEffect(() => {
     if (reviewTab !== 'quality_audit') activeBucketRef.current = reviewTab;
   }, [reviewTab]);
+
+  useEffect(() => {
+    directionFilterRef.current = directionFilter;
+  }, [directionFilter]);
 
   useEffect(() => {
     loadedLimitRef.current = loadedLimit;
@@ -102,17 +110,27 @@ export function App() {
     return false;
   }, []);
 
-  const loadPreview = useCallback(async (bucket: PreviewBucketId, limit = loadedLimitRef.current) => {
+  const loadPreview = useCallback(async (
+    bucket: PreviewBucketId,
+    limit = loadedLimitRef.current,
+    targetOverride?: '' | PlatformKey,
+  ) => {
+    const effectiveTarget = targetOverride === undefined ? directionFilterRef.current : targetOverride;
     try {
       const targetCount = Math.max(PAGE_STEP, limit);
       const firstPageSize = Math.min(100, targetCount);
-      let data = await fetchSyncPreview({ bucket, limit: firstPageSize });
+      let data = await fetchSyncPreview({
+        bucket,
+        limit: firstPageSize,
+        target: effectiveTarget || undefined,
+      });
       if (targetCount > firstPageSize && data.nextCursor) {
         const merged = [...data.items];
         while (merged.length < targetCount && data.nextCursor) {
           const nextPage = await fetchSyncPreview({
             previewId: data.previewId || undefined,
             bucket,
+            target: effectiveTarget || undefined,
             limit: Math.min(100, targetCount - merged.length),
             cursor: data.nextCursor,
           });
@@ -130,6 +148,7 @@ export function App() {
             previewId: data.previewId || curr.preview.previewId,
             generatedAt: data.generatedAt || curr.preview.generatedAt,
             buckets: data.buckets,
+            byTarget: data.byTarget || curr.preview.byTarget,
           },
         }
         : curr));
@@ -264,10 +283,11 @@ export function App() {
   // ---------------- Sync Actions ----------------
 
   async function handleRunSyncNow() {
+    const isBidirectional = appState?.currentMode === 'union_convergence';
     setSyncBusy(true);
     setProgressPolling(true);
     setSyncError('');
-    setSyncMessage('正在执行 Apple Music → QQ 音乐完整同步...');
+    setSyncMessage(isBidirectional ? '正在执行 Apple Music ↔ QQ 音乐双向同步...' : '正在执行 Apple Music → QQ 音乐完整同步...');
     try {
       const res = await runAutoSync({ dryRun: false });
       await refreshState(false);
@@ -286,15 +306,17 @@ export function App() {
     setSyncError('');
     setSyncMessage('正在检查 Apple Music 与 QQ 音乐差异...');
     try {
-      const res = await runSyncCheck({ policy: 'canonical_mirror', targets: ['qq'] });
+      const res = await runSyncCheck();
       const preferredTab: ReviewTabId = pickInitialTab(res.buckets);
       const sameView = activeRoute === 'review' && preferredTab === reviewTab && res.previewId === currentPreviewId;
+      setDirectionFilter('');
+      directionFilterRef.current = '';
       setReviewTab(preferredTab);
       setLoadedLimit(PAGE_STEP);
       loadedLimitRef.current = PAGE_STEP;
       await refreshState(false);
       if (sameView && preferredTab !== 'quality_audit') {
-        await loadPreview(preferredTab, PAGE_STEP);
+        await loadPreview(preferredTab, PAGE_STEP, '');
       }
       setSyncMessage('差异预览已生成。');
       navigateTo('review');
@@ -315,6 +337,29 @@ export function App() {
     if (tab !== 'quality_audit' && !currentPreviewId) {
       setPreviewDetails(null);
     }
+  }
+
+  function handleChangeDirectionFilter(nextTarget: '' | PlatformKey) {
+    setDirectionFilter(nextTarget);
+    directionFilterRef.current = nextTarget;
+    setLoadedLimit(PAGE_STEP);
+    loadedLimitRef.current = PAGE_STEP;
+    setSyncError('');
+    setSyncMessage('');
+    if (reviewTab !== 'quality_audit' && currentPreviewId) {
+      void loadPreview(reviewTab, PAGE_STEP, nextTarget);
+    }
+  }
+
+  async function handleModeChanged() {
+    setDirectionFilter('');
+    directionFilterRef.current = '';
+    setPreviewDetails(null);
+    setLoadedLimit(PAGE_STEP);
+    loadedLimitRef.current = PAGE_STEP;
+    setSyncError('');
+    setSyncMessage('');
+    await refreshState(false);
   }
 
   async function handleLoadMore() {
@@ -339,6 +384,7 @@ export function App() {
       const page = await fetchSyncPreview({
         previewId: previewDetails?.previewId || undefined,
         bucket: reviewTab,
+        target: directionFilterRef.current || undefined,
         limit: PAGE_STEP,
         cursor,
       });
@@ -376,22 +422,29 @@ export function App() {
 
   async function handleResolveAdditions(operationIds?: string[], refresh = false) {
     const bucket = activeBucketRef.current;
+    const activeTarget = directionFilterRef.current;
     setSyncBusy(true);
     setProgressPolling(true);
     setSyncError('');
-    setSyncMessage('正在检索 QQ 音乐高音质官方候选...');
+    setSyncMessage(
+      activeTarget === 'apple'
+        ? '正在检索 Apple Music 目录候选...'
+        : activeTarget === 'qq'
+          ? '正在检索 QQ 音乐高音质官方候选...'
+          : '正在检索目标平台高音质候选...',
+    );
     try {
       await resolveAdditions({
         bucket,
         operationIds,
-        targets: ['qq'],
+        targets: activeTarget ? [activeTarget] : undefined,
         resolveLimit: operationIds?.length || 50,
         searchLimit: 12,
         previewLimit: loadedLimitRef.current,
         refresh,
       });
       await loadPreview(bucket, loadedLimitRef.current);
-      setSyncMessage('已更新 QQ 音乐候选结果。');
+      setSyncMessage('已更新候选匹配结果。');
     } catch (err) {
       if (!handleApiError(err)) setSyncError(errorMessage(err));
       setSyncMessage('');
@@ -485,32 +538,50 @@ export function App() {
   }
 
   async function handleExecuteAdditions(dryRun: boolean) {
+    const activeTarget = directionFilterRef.current;
+    const previewId = previewDetails?.previewId || appState?.preview.previewId || undefined;
+    const targetPhrase = activeTarget === 'apple'
+      ? 'Apple Music'
+      : activeTarget === 'qq'
+        ? 'QQ 音乐'
+        : (appState?.currentMode === 'union_convergence' ? '双向目标平台' : 'QQ 音乐');
     setSyncBusy(true);
     setProgressPolling(true);
     setSyncError('');
-    setSyncMessage(dryRun ? '正在模拟检查新增写入...' : '正在将新增曲目写入 QQ 音乐「我喜欢」...');
+    setSyncMessage(dryRun ? `正在模拟检查 ${targetPhrase} 新增写入...` : `正在将待补齐曲目写入 ${targetPhrase}...`);
     try {
-      const res = await executeAdditions({ targets: ['qq'], dryRun });
+      const res = await executeAdditions({
+        previewId,
+        targets: activeTarget ? [activeTarget] : undefined,
+        dryRun,
+      });
       await refreshState(true);
       const requested = res.add?.requested ?? 0;
       const succeeded = res.add?.succeeded ?? 0;
       const failed = res.add?.failed ?? 0;
       if (!dryRun && res.status === 'failed') {
-        setSyncError(res.message || `新增写入失败（失败 ${formatCount(failed || requested)} 首），请检查 QQ 登录状态。`);
+        setSyncError(res.message || `新增写入失败（失败 ${formatCount(failed || requested)} 首），请检查平台登录状态。`);
         setSyncMessage('');
       } else if (!dryRun && res.status === 'partial') {
-        setSyncError(res.message || `部分新增完成：已写入 ${formatCount(succeeded)} 首，未确认 ${formatCount(failed)} 首。`);
+        const failedDetail = failed > 0 ? `，未确认 ${formatCount(failed)} 首` : '，部分目标平台写入失败，请检查登录状态';
+        setSyncError(res.message || `部分新增完成：已提交 ${formatCount(succeeded)} 首${failedDetail}。`);
         setSyncMessage('');
       } else {
         setSyncMessage(
           res.message
           || (dryRun
-            ? `模拟检查完成：预计新增 ${formatCount(requested)} 首，未修改 QQ 歌单。`
-            : `已成功同步 ${formatCount(succeeded)} 首到 QQ 音乐「我喜欢」。`),
+            ? `模拟检查完成：预计新增 ${formatCount(requested)} 首，未修改歌单。`
+            : `已提交同步 ${formatCount(succeeded)} 首到 ${targetPhrase}。`),
         );
       }
     } catch (err) {
-      if (!handleApiError(err)) setSyncError(errorMessage(err));
+      if (handleApiError(err)) return;
+      if (err instanceof ApiRequestError && err.status === 409) {
+        await refreshState(true);
+        setSyncError(err.message || '当前预览已过期，已自动刷新最新差异列表，请重新核对后再执行。');
+      } else {
+        setSyncError(errorMessage(err));
+      }
       setSyncMessage('');
     } finally {
       setSyncBusy(false);
@@ -582,7 +653,15 @@ export function App() {
     );
   }
 
-  const meta = SCREEN_META[activeRoute];
+  const isBidirectional = appState?.currentMode === 'union_convergence';
+  const meta = activeRoute === 'overview'
+    ? {
+      title: SCREEN_META.overview.title,
+      description: isBidirectional
+        ? 'Apple Music ↔ QQ 音乐双向红心只增不删（ET5T 车机音质优先），安全自动同步。'
+        : SCREEN_META.overview.description,
+    }
+    : SCREEN_META[activeRoute];
   const apple = appState?.platforms.find((p) => p.key === 'apple');
   const qq = appState?.platforms.find((p) => p.key === 'qq');
 
@@ -594,7 +673,7 @@ export function App() {
           <img alt="" className="brand-mark" src={`${MUSIC_ASSET_BASE}/brand-ls.webp`} />
           <div className="brand-copy">
             <strong>Likes Sync</strong>
-            <small>Apple → QQ 车机</small>
+            <small>{isBidirectional ? 'Apple ↔ QQ 双向' : 'Apple → QQ 车机'}</small>
           </div>
         </button>
 
@@ -745,11 +824,13 @@ export function App() {
             <ReviewQueueScreen
               activeTab={reviewTab}
               appState={appState}
+              directionFilter={directionFilter}
               loadedLimit={loadedLimit}
               onApplyAdditionDecision={(id, action, altIdx) => void handleApplyAdditionDecision(id, action, altIdx)}
               onApplyIdentityDecision={(id, action) => void handleApplyIdentityDecision(id, action)}
               onApplyTombstoneDecision={(input) => void handleApplyTombstoneDecision(input)}
               onAuditionPlaybackChange={setAuditionPlayback}
+              onChangeDirectionFilter={handleChangeDirectionFilter}
               onChangeTab={(tab) => void handleChangeReviewTab(tab)}
               onConfirmAndExecuteDeletions={handleConfirmAndExecuteDeletions}
               onExecuteAdditions={(dryRun) => void handleExecuteAdditions(dryRun)}
@@ -777,6 +858,7 @@ export function App() {
             <SettingsScreen
               appState={appState}
               onLogout={() => void handleLogout()}
+              onModeChanged={handleModeChanged}
               onProgressStart={() => setProgressPolling(true)}
               onRefresh={() => refreshState(false)}
             />

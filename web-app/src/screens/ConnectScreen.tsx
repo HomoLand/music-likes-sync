@@ -2,13 +2,12 @@ import {
   Activity,
   Check,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   FileUp,
   KeyRound,
   ListMusic,
   LoaderCircle,
-  LogIn,
-  MonitorUp,
   QrCode,
   RefreshCcw,
   ShieldCheck,
@@ -18,19 +17,15 @@ import {
 import { type ChangeEvent, type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 
 import {
-  checkAppleConnection,
-  checkQQBrowserLogin,
   checkQQHealth,
   checkQQQrLogin,
   clearAppleToken,
   fetchQQPlaylists,
   importAppleLibrary,
-  openQQBrowserLogin,
   refreshAppleLibrary,
   refreshQQSnapshot,
   saveAppleToken,
   saveQQCookie,
-  startAppleConnection,
   startQQQrLogin,
 } from '../api/client';
 import type { AppStateSummary, PlatformSummary, QQPlaylistSummary, QQQrSession } from '../api/types';
@@ -49,12 +44,14 @@ interface ConnectScreenProps {
   onProgressStart: () => void;
 }
 
-type ActiveModal = 'apple_token' | 'apple_browser' | 'qq_qr' | 'qq_cookie' | 'qq_playlists' | null;
+type ActiveModal = 'apple_token' | 'qq_qr' | 'qq_cookie' | 'qq_playlists' | null;
 
 const TOKEN_EXTRACT_SCRIPT = 'copy(MusicKit.getInstance().musicUserToken)';
+const MAX_QR_POLL_FAILURES = 3;
 
 export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectScreenProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const qqPollFailuresRef = useRef(0);
   const [modal, setModal] = useState<ActiveModal>(null);
   const [busyAction, setBusyAction] = useState('');
   const [message, setMessage] = useState('');
@@ -64,14 +61,11 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
   const [tokenInput, setTokenInput] = useState('');
   const [copiedScript, setCopiedScript] = useState(false);
 
-  // Apple browser polling
-  const [applePolling, setApplePolling] = useState(false);
-  const [appleStatusText, setAppleStatusText] = useState('');
-
-  // QQ QR & browser polling
+  // QQ pure-HTTP QR polling
   const [qqQrSession, setQqQrSession] = useState<QQQrSession | null>(null);
   const [qqQrMethod, setQqQrMethod] = useState<'qq' | 'wechat'>('qq');
-  const [qqBrowserPolling, setQqBrowserPolling] = useState(false);
+  const [qqQrPolling, setQqQrPolling] = useState(false);
+  const [qqQrExpired, setQqQrExpired] = useState(false);
   const [qqStatusText, setQqStatusText] = useState('');
 
   // QQ Cookie fallback
@@ -80,19 +74,21 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
   // QQ Playlists
   const [qqPlaylists, setQqPlaylists] = useState<QQPlaylistSummary[]>([]);
 
+  const isBidirectional = appState?.currentMode === 'union_convergence';
   const apple = findPlatform(appState, 'apple');
   const qq = findPlatform(appState, 'qq');
   const busy = Boolean(busyAction);
 
   const finishQQConnected = useCallback(async () => {
     setBusyAction('qq-snapshot');
+    setQqQrPolling(false);
+    setQqQrExpired(false);
     setQqStatusText('登录成功，正在同步 QQ 音乐「我喜欢」快照...');
     setError('');
     try {
       await refreshQQSnapshot();
       await onRefresh();
       setQqQrSession(null);
-      setQqBrowserPolling(false);
       setMessage('QQ 音乐已连接，可前往同步中心开始同步。');
       setQqStatusText('已连接，可前往同步中心同步');
     } catch (err) {
@@ -102,48 +98,10 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
     }
   }, [onRefresh]);
 
-  // Apple browser polling
-  useEffect(() => {
-    if (!applePolling) return undefined;
-    let cancelled = false;
-    let timer = 0;
-
-    const poll = async () => {
-      try {
-        const res = await checkAppleConnection();
-        if (cancelled) return;
-        setAppleStatusText(res.status.message || res.message);
-        if (res.status.done) {
-          setApplePolling(false);
-          setMessage('Apple Music 已连接，可前往同步中心同步。');
-          await onRefresh();
-          return;
-        }
-        if (!res.status.waiting) {
-          setApplePolling(false);
-          setError(res.message);
-          return;
-        }
-        timer = window.setTimeout(() => void poll(), 1800);
-      } catch (err) {
-        if (!cancelled) {
-          setApplePolling(false);
-          setError(errorMessage(err));
-        }
-      }
-    };
-
-    timer = window.setTimeout(() => void poll(), 800);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [applePolling, onRefresh]);
-
-  // QQ QR polling
+  // Resilient QQ QR polling (allows up to 3 consecutive transient errors; stops immediately on qr_expired)
   useEffect(() => {
     const key = qqQrSession?.key;
-    if (!key) return undefined;
+    if (!key || !qqQrPolling) return undefined;
     let cancelled = false;
     let timer = 0;
 
@@ -151,23 +109,34 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
       try {
         const res = await checkQQQrLogin(key);
         if (cancelled) return;
+        qqPollFailuresRef.current = 0;
+        setError('');
         setQqStatusText(res.status?.message || res.message);
         if (res.status?.done) {
+          setQqQrPolling(false);
           setQqQrSession(null);
           await finishQQConnected();
           return;
         }
-        if (!res.status?.waiting) {
-          setQqQrSession(null);
-          setError(res.message);
+        if (res.status?.code === 'qr_expired' || !res.status?.waiting) {
+          setQqQrPolling(false);
+          setQqQrExpired(true);
+          setError(res.status?.code === 'qr_expired' ? '二维码已过期，请点击「重新获取二维码」。' : res.message);
           return;
         }
         timer = window.setTimeout(() => void poll(), 1600);
       } catch (err) {
-        if (!cancelled) {
-          setQqQrSession(null);
-          setError(errorMessage(err));
+        if (cancelled) return;
+        qqPollFailuresRef.current += 1;
+        const attempts = qqPollFailuresRef.current;
+        if (attempts < MAX_QR_POLL_FAILURES) {
+          setQqStatusText(`网络波动，正在自动重试（${attempts}/${MAX_QR_POLL_FAILURES}）...`);
+          timer = window.setTimeout(() => void poll(), 1800);
+          return;
         }
+        setQqQrPolling(false);
+        setQqQrExpired(true);
+        setError(`连续 ${MAX_QR_POLL_FAILURES} 次状态查询超时：${errorMessage(err)}，请点击「重新获取二维码」。`);
       }
     };
 
@@ -176,50 +145,14 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [qqQrSession?.key, finishQQConnected]);
-
-  // QQ browser polling
-  useEffect(() => {
-    if (!qqBrowserPolling) return undefined;
-    let cancelled = false;
-    let timer = 0;
-
-    const poll = async () => {
-      try {
-        const res = await checkQQBrowserLogin();
-        if (cancelled) return;
-        setQqStatusText(res.status?.message || res.message);
-        if (res.status?.done) {
-          setQqBrowserPolling(false);
-          await finishQQConnected();
-          return;
-        }
-        if (!res.status?.waiting) {
-          setQqBrowserPolling(false);
-          setError(res.message);
-          return;
-        }
-        timer = window.setTimeout(() => void poll(), 1800);
-      } catch (err) {
-        if (!cancelled) {
-          setQqBrowserPolling(false);
-          setError(errorMessage(err));
-        }
-      }
-    };
-
-    timer = window.setTimeout(() => void poll(), 700);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [qqBrowserPolling, finishQQConnected]);
+  }, [qqQrSession?.key, qqQrPolling, finishQQConnected]);
 
   function closeModal() {
     setModal(null);
-    setApplePolling(false);
-    setQqBrowserPolling(false);
+    setQqQrPolling(false);
+    setQqQrExpired(false);
     setQqQrSession(null);
+    qqPollFailuresRef.current = 0;
     setTokenInput('');
     setCookieInput('');
     setError('');
@@ -289,30 +222,6 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
     }
   }
 
-  async function handleStartAppleBrowser() {
-    setModal('apple_browser');
-    setApplePolling(false);
-    setError('');
-    setAppleStatusText('正在打开本机 Apple Music 登录窗口...');
-    setBusyAction('apple-browser');
-    try {
-      const res = await startAppleConnection();
-      setAppleStatusText(res.status.message || res.message);
-      if (res.status.done) {
-        setMessage('Apple Music 已连接，可前往同步中心同步。');
-        await onRefresh();
-      } else if (res.status.waiting) {
-        setApplePolling(true);
-      } else {
-        setError(res.message);
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusyAction('');
-    }
-  }
-
   async function handleAppleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -334,8 +243,10 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
 
   async function handleStartQQQr(force = false) {
     setModal('qq_qr');
-    setQqBrowserPolling(false);
+    setQqQrPolling(false);
+    setQqQrExpired(false);
     setQqQrSession(null);
+    qqPollFailuresRef.current = 0;
     setError('');
     setQqStatusText('正在生成腾讯官方登录二维码...');
     setBusyAction('qq-qr');
@@ -347,28 +258,15 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
         return;
       }
       if (!session.key || (!session.images.qq && !session.images.wechat)) {
-        setError('未获取到可用二维码，请点击重试或使用 Cookie 备用方案。');
+        setQqQrExpired(true);
+        setError('未获取到可用二维码，请点击「重新获取二维码」或使用 Cookie 备用方案。');
         return;
       }
       setQqQrMethod(session.images.qq ? 'qq' : 'wechat');
       setQqQrSession(session);
+      setQqQrPolling(true);
     } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusyAction('');
-    }
-  }
-
-  async function handleStartQQQuickLogin() {
-    setQqQrSession(null);
-    setError('');
-    setQqStatusText('正在打开本机登录窗口...');
-    setBusyAction('qq-browser');
-    try {
-      const res = await openQQBrowserLogin();
-      setQqStatusText(res.message);
-      setQqBrowserPolling(true);
-    } catch (err) {
+      setQqQrExpired(true);
       setError(errorMessage(err));
     } finally {
       setBusyAction('');
@@ -446,8 +344,15 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
             <div className="connect-brand">
               <PlatformArtwork platform="apple" size="md" />
               <div>
-                <span className="eyebrow apple">源平台 · 红心来源</span>
-                <h2>Apple Music</h2>
+                <span className="eyebrow apple">{isBidirectional ? '双向同步 · 红心歌单' : '源平台 · 红心来源'}</span>
+                <div className="brand-title-row">
+                  <h2>Apple Music</h2>
+                  {apple.storefront ? (
+                    <span className="storefront-badge" data-testid="apple-storefront-badge">
+                      商店：{apple.storefront.toUpperCase()}
+                    </span>
+                  ) : null}
+                </div>
               </div>
             </div>
             <StatusPill tone={platformTone(apple.status)}>
@@ -473,7 +378,9 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
           </dl>
 
           <p className="connect-desc">
-            推荐使用纯 HTTP Music-User-Token 模式，无需常驻浏览器即可在 Docker/NAS 环境稳定静默刷新红心曲库。
+            {apple.status === 'connected' && apple.credentialPresent
+              ? '支持纯协议读取与双向红心写入，无需浏览器；会话仅保存在本机。'
+              : '配置 Music-User-Token 即可启用纯协议读取与双向红心写入，无需浏览器。'}
           </p>
 
           <div className="connect-actions">
@@ -488,7 +395,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
               type="button"
             >
               <KeyRound size={15} />
-              {apple.credentialPresent ? '更新 Music-User-Token' : '粘贴 Music-User-Token'}
+              配置 / 更新 Apple Token
             </button>
             <button
               className="secondary-button"
@@ -497,29 +404,29 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
               type="button"
             >
               {busyAction === 'apple-refresh' ? <LoaderCircle className="spin" size={15} /> : <RefreshCcw size={15} />}
-              立即刷新红心
-            </button>
-            <button
-              className="ghost-button"
-              data-testid="react-apple-connect"
-              disabled={busy}
-              onClick={() => void handleStartAppleBrowser()}
-              type="button"
-            >
-              <LogIn size={15} />
-              本机浏览器连接
-            </button>
-            <button
-              className="ghost-button"
-              data-testid="react-apple-import-trigger"
-              disabled={busy}
-              onClick={() => fileInputRef.current?.click()}
-              type="button"
-            >
-              <FileUp size={15} />
-              导入 CSV / JSON
+              立即刷新喜爱歌曲
             </button>
           </div>
+
+          <details className="connect-fallback-details">
+            <summary>
+              <ChevronDown size={14} />
+              更多方式：手动导入 CSV / JSON 备份文件
+            </summary>
+            <div className="connect-fallback-body">
+              <p>仅在无法提供 Music-User-Token 时用于离线读取，导入模式下不支持向 Apple Music 写回红心。</p>
+              <button
+                className="ghost-button compact"
+                data-testid="react-apple-import-trigger"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+                type="button"
+              >
+                <FileUp size={14} />
+                手动导入 CSV / JSON
+              </button>
+            </div>
+          </details>
         </article>
 
         {/* Card 2: QQ Music */}
@@ -528,7 +435,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
             <div className="connect-brand">
               <PlatformArtwork platform="qq" size="md" />
               <div>
-                <span className="eyebrow qq">目标平台 · ET5T 车机</span>
+                <span className="eyebrow qq">{isBidirectional ? '双向同步 · ET5T 车机' : '目标平台 · ET5T 车机'}</span>
                 <h2>QQ 音乐</h2>
               </div>
             </div>
@@ -555,7 +462,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
           </dl>
 
           <p className="connect-desc">
-            支持手机 QQ / 微信扫码登录，会话仅保存在本机数据目录；失效时可通过 Bark 第一时间推送提醒。
+            纯协议直连，秒出二维码 · 无需容器浏览器。支持手机 QQ / 微信扫码，会话仅保存在本机数据目录。
           </p>
 
           <div className="connect-actions">
@@ -567,7 +474,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
               type="button"
             >
               <QrCode size={15} />
-              {qq.status === 'connected' ? '重新扫码' : '扫码连接'}
+              扫码连接 QQ 音乐
             </button>
             <button
               className="secondary-button"
@@ -577,7 +484,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
               type="button"
             >
               {busyAction === 'qq-health' ? <LoaderCircle className="spin" size={15} /> : <Activity size={15} />}
-              检测连接健康度
+              检查登录健康
             </button>
             {qq.credentialPresent ? (
               <button
@@ -674,36 +581,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
         </div>
       ) : null}
 
-      {/* Modal: Apple Browser */}
-      {modal === 'apple_browser' ? (
-        <div className="modal-backdrop" onClick={closeModal} role="presentation">
-          <section aria-modal="true" className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog">
-            <header className="modal-header">
-              <div className="modal-title-group">
-                <PlatformArtwork platform="apple" size="sm" />
-                <div>
-                  <h2>本机浏览器连接 Apple Music</h2>
-                  <p>仅限本机桌面环境使用。</p>
-                </div>
-              </div>
-              <button aria-label="关闭" className="icon-button" onClick={closeModal} type="button"><X size={18} /></button>
-            </header>
-            <div className="modal-body">
-              <div className={`stage-banner ${applePolling ? 'active' : ''}`}>
-                {applePolling ? <LoaderCircle className="spin" size={18} /> : <CheckCircle2 size={18} />}
-                <span>{appleStatusText || '请在弹出的浏览器窗口中登录 Apple Music。'}</span>
-              </div>
-              {error ? <p className="inline-feedback error compact">{error}</p> : null}
-              <p className="privacy-hint"><ShieldCheck size={14} />登录后会自动捕获并关闭检测。</p>
-            </div>
-            <footer className="modal-footer">
-              <button className="ghost-button" onClick={closeModal} type="button">关闭</button>
-            </footer>
-          </section>
-        </div>
-      ) : null}
-
-      {/* Modal: QQ QR */}
+      {/* Modal: QQ QR (pure HTTP, resilient polling) */}
       {modal === 'qq_qr' ? (
         <div className="modal-backdrop" onClick={closeModal} role="presentation">
           <section aria-modal="true" className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog">
@@ -712,7 +590,7 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
                 <PlatformArtwork platform="qq" size="sm" />
                 <div>
                   <h2>扫码连接 QQ 音乐</h2>
-                  <p>支持手机 QQ / 微信扫码授权。</p>
+                  <p>纯协议直连，秒出二维码 · 无需容器浏览器</p>
                 </div>
               </div>
               <button aria-label="关闭" className="icon-button" onClick={closeModal} type="button"><X size={18} /></button>
@@ -754,22 +632,27 @@ export function ConnectScreen({ appState, onRefresh, onProgressStart }: ConnectS
                 </div>
               ) : null}
 
-              <div className={`stage-banner ${qqQrSession || qqBrowserPolling ? 'active' : ''}`}>
-                {qqQrSession || qqBrowserPolling || busyAction === 'qq-snapshot'
+              <div className={`stage-banner ${qqQrPolling ? 'active' : ''}`}>
+                {qqQrPolling || busyAction === 'qq-snapshot'
                   ? <LoaderCircle className="spin" size={17} />
                   : <CheckCircle2 size={17} />}
                 <span>{qqStatusText || '等待生成二维码'}</span>
               </div>
               {error ? <p className="inline-feedback error compact">{error}</p> : null}
+              <p className="privacy-hint"><ShieldCheck size={14} />会话仅保存在本机，不会上传到第三方服务。</p>
             </div>
             <footer className="modal-footer space-between">
-              <button className="ghost-button" disabled={busy} onClick={() => void handleStartQQQuickLogin()} type="button">
-                <MonitorUp size={15} />
-                本机快捷登录兜底
+              <button className="ghost-button" disabled={busy} onClick={closeModal} type="button">
+                取消
               </button>
-              <button className="secondary-button" disabled={busy} onClick={() => void handleStartQQQr(true)} type="button">
+              <button
+                className={qqQrExpired ? 'primary-button' : 'secondary-button'}
+                disabled={busy}
+                onClick={() => void handleStartQQQr(true)}
+                type="button"
+              >
                 <RefreshCcw size={15} />
-                刷新二维码
+                {qqQrExpired ? '重新获取二维码' : '刷新二维码'}
               </button>
             </footer>
           </section>
@@ -880,10 +763,7 @@ function platformTone(status: PlatformSummary['status']): 'success' | 'warning' 
 
 function appleStatusBadge(platform: PlatformSummary): string {
   if (platform.status === 'expired') return 'Token 已失效';
-  if (platform.status === 'connected') {
-    if (platform.connectionMode?.includes('browser') || platform.connectionMode?.includes('edge')) return '已连接 · 浏览器';
-    return '已连接 · 纯 HTTP';
-  }
+  if (platform.status === 'connected') return '已连接 · 纯 HTTP';
   if (platform.status === 'needs_attention') return '待检查';
   return '未连接';
 }

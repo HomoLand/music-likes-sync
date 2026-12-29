@@ -59,7 +59,7 @@ export async function fetchQQLiked(cookie, options = {}) {
 
 export async function listQQPlaylists(cookie, options = {}) {
   const parsed = requireQQCookie(cookie);
-  const created = await getQQUserSonglists(cookie, options.uin || parsed.uin);
+  const created = await getQQUserSonglists(cookie, options.uin || parsed.uin, options.fetchImpl);
   return (created?.list || []).map((item, index) => normalizeQQPlaylist(item, index));
 }
 
@@ -467,14 +467,14 @@ async function findLikedPlaylist(cookie, uin) {
   return liked || null;
 }
 
-async function getQQUserSonglists(cookie, uin) {
+async function getQQUserSonglists(cookie, uin, fetchImpl) {
   const parsed = parseCookie(cookie);
   const hostuin = String(uin || parsed.uin || '').replace(/\D/g, '');
   try {
-    return await getQQUserSonglistsViaMusicu(cookie, hostuin);
+    return await getQQUserSonglistsViaMusicu(cookie, hostuin, fetchImpl);
   } catch (modernError) {
     try {
-      return await getQQUserSonglistsLegacy(cookie, hostuin);
+      return await getQQUserSonglistsLegacy(cookie, hostuin, fetchImpl);
     } catch (legacyError) {
       throw new Error(
         `QQ 音乐获取用户歌单失败：${formatErrorMessage(modernError)}；兼容接口：${formatErrorMessage(legacyError)}`,
@@ -483,7 +483,7 @@ async function getQQUserSonglists(cookie, uin) {
   }
 }
 
-async function getQQUserSonglistsViaMusicu(cookie, hostuin) {
+async function getQQUserSonglistsViaMusicu(cookie, hostuin, fetchImpl) {
   const result = await postQQMusicu(cookie, {
     req_0: {
       module: 'music.musicasset.PlaylistBaseRead',
@@ -493,7 +493,7 @@ async function getQQUserSonglistsViaMusicu(cookie, hostuin) {
         bWithoutStatus: false,
       },
     },
-  });
+  }, fetchImpl);
   const response = result?.req_0 || {};
   const code = Number(response.code ?? result?.code ?? 0);
   const list = response.data?.v_playlist;
@@ -508,8 +508,9 @@ async function getQQUserSonglistsViaMusicu(cookie, hostuin) {
   };
 }
 
-async function getQQUserSonglistsLegacy(cookie, hostuin) {
+async function getQQUserSonglistsLegacy(cookie, hostuin, fetchImpl) {
   const result = await qqFetchJson({
+    fetchImpl,
     url: 'https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss',
     data: {
       hostUin: 0,
@@ -598,6 +599,23 @@ async function getQQSonglist(cookie, id) {
     throw new Error(`QQ 音乐读取歌单失败：code ${Number(result.code)}`);
   }
   return detail;
+}
+
+export async function verifyQQWriteAuth(cookie, options = {}) {
+  const parsed = parseCookie(cookie);
+  const expired = () => Object.assign(new Error('QQ 音乐写入凭据已失效。'), { authExpired: true });
+  if (!Number(parsed.uin) || !(parsed.qm_keyst || parsed.qqmusic_key)) throw expired();
+  const url = new URL('https://c.y.qq.com/splcloud/fcgi-bin/fcg_musiclist_getmyfav.fcg');
+  url.search = new URLSearchParams({ dirid: 201, dirinfo: 1, g_tk: qqGtk(parsed, true), format: 'json' });
+  const response = await qqRequest(url, {
+    headers: { cookie: normalizeCookieHeader(cookie), referer: 'https://y.qq.com/n/yqq/playlist' },
+    signal: AbortSignal.timeout(15000),
+  }, options.fetchImpl);
+  if ([401, 403].includes(response.status)) throw expired();
+  if (!response.ok) throw new Error('QQ 音乐暂时不可达。');
+  const result = decodeQQJson(await response.text());
+  if (result?.code == null || Number(result.code) !== 0) throw expired();
+  return true;
 }
 
 async function getQQSonglistMap(cookie, dirid) {
@@ -745,7 +763,7 @@ async function qqFetchJson(options = {}) {
     ).toString();
   }
 
-  const response = await qqRequest(url, fetchOptions);
+  const response = await qqRequest(url, fetchOptions, options.fetchImpl);
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`QQ 音乐请求失败：HTTP ${response.status}`);
@@ -1044,7 +1062,7 @@ async function removeQQSongsViaMusicu(cookie, playlist, tracks) {
   return data;
 }
 
-async function postQQMusicu(cookie, payload) {
+async function postQQMusicu(cookie, payload, fetchImpl) {
   const response = await qqRequest(QQ_MUSICU_URL, {
     method: 'POST',
     headers: {
@@ -1055,7 +1073,7 @@ async function postQQMusicu(cookie, payload) {
       comm: buildQQMusicuComm(cookie),
       ...payload,
     }),
-  });
+  }, fetchImpl);
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`QQ 音乐请求失败：HTTP ${response.status}`);

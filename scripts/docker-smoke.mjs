@@ -128,7 +128,7 @@ function runStaticChecks() {
   checks.push(assertIncludes(dockerfile, 'ENV NODE_ENV=production', 'sets production NODE_ENV'));
   checks.push(assertIncludes(dockerfile, 'HOST=0.0.0.0', 'binds the container server to all interfaces'));
   checks.push(assertIncludes(dockerfile, 'apk add --no-cache ffmpeg', 'installs FFmpeg for local Chromaprint alignment'));
-  checks.push(assertIncludes(dockerfile, 'chromium', 'installs Chromium for container-native QQ login'));
+  checks.push(assertNotIncludes(dockerfile, 'chromium', 'does not bundle Chromium after V3 pure-HTTP auth migration'));
   checks.push(assertIncludes(dockerfile, 'RUN npm ci --omit=dev', 'installs production dependencies reproducibly'));
   checks.push(assertIncludes(dockerfile, 'COPY src ./src', 'copies backend source'));
   checks.push(assertIncludes(dockerfile, 'COPY --from=web-build /app/web-app/dist ./web-app/dist', 'copies the built React frontend'));

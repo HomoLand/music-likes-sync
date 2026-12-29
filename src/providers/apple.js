@@ -14,14 +14,13 @@ import {
   trackArtworkUrl,
   trackPreviewUrl,
 } from '../track-media.js';
-import { runAppleMusicKitTask, selectAppleFavoritePlaylist } from '../apple-edge.js';
 import { buildAppleSnapshotFromTracks } from '../apple.js';
 import { appleSourceIdentity } from '../auto-sync.js';
 
 export const APPLE_DEV_TOKEN_CACHE = path.join(DATA_DIR, 'apple-dev-token-cache.json');
 
 const DEFAULT_LIMIT = 12;
-const DEFAULT_BATCH_SIZE = 50;
+const DEFAULT_BATCH_SIZE = 20;
 const APPLE_EQUIVALENT_BATCH_SIZE = 300;
 const CACHE_FILE = path.join(DATA_DIR, 'apple-catalog-cache.json');
 const CACHE_VERSION = 1;
@@ -29,7 +28,7 @@ const APPLE_SEARCH_SOURCE = String(process.env.APPLE_SEARCH_SOURCE || 'apple-web
 const APPLE_STOREFRONT = String(process.env.APPLE_STOREFRONT || 'us').trim().toLowerCase();
 const APPLE_SEARCH_INTERVAL_MS = Math.max(
   0,
-  Number(process.env.APPLE_SEARCH_INTERVAL_MS || (APPLE_SEARCH_SOURCE === 'musickit' ? 2200 : 700)),
+  Number(process.env.APPLE_SEARCH_INTERVAL_MS || 700),
 );
 const APPLE_RATE_LIMIT_RETRY_MS = parseDelayList(process.env.APPLE_RATE_LIMIT_RETRY_MS || '10000,30000');
 const ITUNES_SEARCH_URL = 'https://itunes.apple.com/search';
@@ -48,7 +47,8 @@ export async function searchAppleTracks(query, options = {}) {
   const limit = Math.min(25, Math.max(1, Number(options.limit || DEFAULT_LIMIT)));
   const refresh = Boolean(options.refresh);
   const cache = await loadCatalogCache();
-  const cacheKey = catalogCacheKey(keyword);
+  const storefront = normalizeStorefront(options.storefront);
+  const cacheKey = `${storefront}:${catalogCacheKey(keyword)}`;
   const cached = cache.queries[cacheKey];
   if (!refresh && isReusableCatalogEntry(cached, limit)) {
     return cached.songs.slice(0, limit).map(normalizeAppleCatalogSong);
@@ -59,16 +59,24 @@ export async function searchAppleTracks(query, options = {}) {
     limit,
     cache,
     cacheKey,
-    onRetry: options.onRetry,
+    options: { ...options, storefront },
   }));
 }
 
-async function searchAppleTracksWithRetry({ keyword, limit, cache, cacheKey, onRetry }) {
+async function searchAppleTracksWithRetry({ keyword, limit, cache, cacheKey, options }) {
+  const { storefront, onRetry } = options;
   let lastError = null;
   for (let attempt = 0; attempt <= APPLE_RATE_LIMIT_RETRY_MS.length; attempt += 1) {
     try {
       await throttleAppleSearch();
-      const result = await searchAppleCatalog(keyword, limit);
+      const result = await searchAppleCatalog(keyword, limit, options);
+      if (!result.songs.length && storefront !== 'cn') {
+        const cn = await searchAppleCatalog(keyword, limit, { ...options, storefront: 'cn' });
+        const equivalents = await fetchAppleEquivalentSongs(cn.songs.map((song) => song.id), options);
+        const ids = [...equivalents.values()].flat().map((song) => song.id);
+        const songs = await fetchAppleCatalogSongsByIds(ids, options);
+        result.songs = songs.filter((song) => ids.includes(String(song.id)) && song.attributes).slice(0, limit).map(compactAppleApiSong);
+      }
       const entry = {
         query: keyword,
         key: cacheKey,
@@ -98,78 +106,63 @@ async function searchAppleTracksWithRetry({ keyword, limit, cache, cacheKey, onR
   throw lastError;
 }
 
-async function searchAppleCatalog(keyword, limit) {
-  if (APPLE_SEARCH_SOURCE !== 'musickit' && APPLE_SEARCH_SOURCE !== 'itunes') {
-    try {
-      return await searchAppleWebTracks(keyword, limit);
-    } catch (error) {
-      if (APPLE_SEARCH_SOURCE === 'apple-web') {
-        try {
-          return await searchItunesTracks(keyword, limit);
-        } catch {
-          throw error;
-        }
-      }
-      throw error;
-    }
-  }
-  if (APPLE_SEARCH_SOURCE === 'itunes') {
-    try {
-      return await searchItunesTracks(keyword, limit);
-    } catch (error) {
-      throw error;
-    }
-  }
-  const result = await runAppleMusicKitTask(searchAppleCatalogTask, { query: keyword, limit }, 60000);
-  return {
-    ...result,
-    source: 'musickit',
-  };
+function normalizeStorefront(value) {
+  const storefront = String(value || APPLE_STOREFRONT).trim().toLowerCase();
+  if (!/^[a-z]{2}$/.test(storefront)) throw new Error('Apple Music 商店地区无效。');
+  return storefront;
 }
 
-async function searchAppleWebTracks(keyword, limit) {
-  let emptyResult = null;
-  for (const term of itunesFallbackTerms(keyword)) {
-    const result = await fetchAppleWebTracks(term, limit);
-    if (result.songs.length || !emptyResult) emptyResult = result;
-    if (result.songs.length) return result;
+async function appleRequest(url, options = {}, musicUserToken = '', method = 'GET') {
+  for (let attempt = 0; ; attempt++) {
+    const token = (!attempt && options.token) || await getAppleWebToken(options);
+    const response = await (options.fetchImpl || fetch)(url, {
+      method, redirect: 'error', signal: AbortSignal.timeout(options.timeoutMs || 20000),
+      headers: {
+        accept: 'application/json', authorization: `Bearer ${token}`,
+        ...(musicUserToken ? { 'music-user-token': musicUserToken } : {}),
+        origin: 'https://music.apple.com', referer: 'https://music.apple.com/',
+        'accept-language': 'zh-CN,zh;q=0.9', 'user-agent': 'curl/8.0',
+      },
+    });
+    const expired = [401, 403].includes(response.status);
+    if (expired && !attempt && !process.env.APPLE_DEVELOPER_TOKEN && options.retry !== false) {
+      appleWebToken = null;
+      continue;
+    }
+    if (!response.ok) throw Object.assign(new Error(`Apple Music HTTP ${response.status}`), { expired });
+    return response;
   }
-  return emptyResult || {
-    storefront: APPLE_STOREFRONT,
-    source: 'apple-web',
-    songs: [],
-  };
 }
 
-async function fetchAppleWebTracks(keyword, limit, retry = true) {
-  const token = await getAppleWebToken();
-  const url = new URL(`${APPLE_WEB_API_URL}/v1/catalog/${APPLE_STOREFRONT}/search`);
-  url.searchParams.set('term', keyword);
-  url.searchParams.set('types', 'songs');
-  url.searchParams.set('limit', String(limit));
-  url.searchParams.set('platform', 'web');
-  const response = await fetch(url, {
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${token}`,
-      origin: 'https://music.apple.com',
-      referer: 'https://music.apple.com/',
-      'user-agent': 'curl/8.0',
-    },
-  });
-  if ((response.status === 401 || response.status === 403) && retry) {
-    appleWebToken = null;
-    return fetchAppleWebTracks(keyword, limit, false);
-  }
-  if (!response.ok) {
-    throw new Error(`Apple catalog search failed: HTTP ${response.status}`);
-  }
+export async function getAppleUserStorefront(musicUserToken, options = {}) {
+  if (!musicUserToken?.trim()) throw new Error('缺少 Apple Music 用户令牌。');
+  const response = await appleRequest(`${APPLE_WEB_API_URL}/v1/me/storefront?platform=web`, { ...options, timeoutMs: 15000 }, musicUserToken);
   const payload = await response.json();
-  return {
-    storefront: APPLE_STOREFRONT,
-    source: 'apple-web',
-    songs: (payload.results?.songs?.data || []).map(compactAppleApiSong),
-  };
+  const id = payload?.data?.[0]?.id;
+  if (!id) throw new Error('无法确定 Apple Music 商店地区。');
+  return normalizeStorefront(id);
+}
+
+async function searchAppleCatalog(keyword, limit, options) {
+  if (APPLE_SEARCH_SOURCE === 'itunes') return searchItunesTracks(keyword, limit, options);
+  try {
+    let result;
+    for (const term of itunesFallbackTerms(keyword)) {
+      result = await fetchAppleWebTracks(term, limit, options);
+      if (result.songs.length) break;
+    }
+    return result;
+  } catch (error) {
+    try { return await searchItunesTracks(keyword, limit, options); } catch { throw error; }
+  }
+}
+
+async function fetchAppleWebTracks(keyword, limit, options) {
+  const { storefront } = options;
+  const url = new URL(`${APPLE_WEB_API_URL}/v1/catalog/${storefront}/search`);
+  url.search = new URLSearchParams({ term: keyword, types: 'songs', limit, platform: 'web', l: 'zh-Hans-CN' });
+  const payload = await (await appleRequest(url, options)).json();
+  return { storefront, source: 'apple-web', songs: (payload.results?.songs?.data || []).map(compactAppleApiSong) };
 }
 
 function compactAppleApiSong(song = {}) {
@@ -242,30 +235,13 @@ export async function resolveAppleTracksMedia(tracks = [], options = {}) {
   }));
 }
 
-async function fetchAppleCatalogSongsByIds(ids, options = {}) {
+export async function fetchAppleCatalogSongsByIds(ids, options = {}) {
   const values = unique(ids);
   if (!values.length) return [];
-  const storefront = String(options.storefront || APPLE_STOREFRONT).trim().toLowerCase();
-  const token = String(options.token || await getAppleWebToken()).trim();
-  const request = options.fetchImpl || fetch;
+  const storefront = normalizeStorefront(options.storefront);
   const url = new URL(`${APPLE_WEB_API_URL}/v1/catalog/${storefront}/songs`);
-  url.searchParams.set('ids', values.join(','));
-  url.searchParams.set('platform', 'web');
-  url.searchParams.set('l', 'zh-Hans-CN');
-  const response = await request(url, {
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${token}`,
-      origin: 'https://music.apple.com',
-      referer: 'https://music.apple.com/',
-      'user-agent': 'curl/8.0',
-    },
-  });
-  if ((response.status === 401 || response.status === 403) && !options.token && options.retry !== false) {
-    appleWebToken = null;
-    return fetchAppleCatalogSongsByIds(values, { ...options, retry: false });
-  }
-  if (!response.ok) throw new Error(`Apple Music 媒体信息读取失败：HTTP ${response.status}`);
+  url.search = new URLSearchParams({ ids: values.join(','), platform: 'web', l: 'zh-Hans-CN' });
+  const response = await appleRequest(url, options);
   const payload = await response.json();
   return Array.isArray(payload?.data) ? payload.data : [];
 }
@@ -273,28 +249,11 @@ async function fetchAppleCatalogSongsByIds(ids, options = {}) {
 export async function fetchAppleEquivalentSongs(ids, options = {}) {
   const values = unique(ids).slice(0, APPLE_EQUIVALENT_BATCH_SIZE);
   if (!values.length) return new Map();
-  const storefront = String(options.storefront || APPLE_STOREFRONT).trim().toLowerCase();
-  const token = String(options.token || await getAppleWebToken()).trim();
-  const request = options.fetchImpl || fetch;
+  const storefront = normalizeStorefront(options.storefront);
   const url = new URL(`${APPLE_WEB_API_URL}/v1/catalog/${storefront}/songs`);
   url.searchParams.set('filter[equivalents]', values.join(','));
   url.searchParams.set('platform', 'web');
-  const response = await request(url, {
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${token}`,
-      origin: 'https://music.apple.com',
-      referer: 'https://music.apple.com/',
-      'user-agent': 'curl/8.0',
-    },
-  });
-  if ((response.status === 401 || response.status === 403) && !options.token && options.retry !== false) {
-    appleWebToken = null;
-    return fetchAppleEquivalentSongs(values, { ...options, retry: false });
-  }
-  if (!response.ok) {
-    throw new Error(`Apple equivalent catalog lookup failed for ${storefront}: HTTP ${response.status}`);
-  }
+  const response = await appleRequest(url, options);
 
   const payload = await response.json();
   const resources = new Map((payload?.data || []).map((song) => [String(song?.id || ''), song]));
@@ -302,8 +261,8 @@ export async function fetchAppleEquivalentSongs(ids, options = {}) {
   return new Map(values.map((sourceId) => {
     const refs = Array.isArray(equivalents[sourceId]) ? equivalents[sourceId] : [];
     const songs = refs
-      .map((ref) => resources.get(String(ref?.id || '')))
-      .filter(Boolean)
+      .filter((ref) => ref?.id)
+      .map((ref) => resources.get(String(ref.id)) || ref)
       .map(compactAppleEquivalentSong);
     if (!songs.length && resources.has(sourceId)) {
       songs.push(compactAppleEquivalentSong(resources.get(sourceId)));
@@ -330,11 +289,12 @@ function compactAppleEquivalentSong(song = {}) {
   };
 }
 
-export async function getAppleWebToken() {
+export async function getAppleWebToken(options = {}) {
   if (process.env.APPLE_DEVELOPER_TOKEN?.trim()) return process.env.APPLE_DEVELOPER_TOKEN.trim();
   if (appleWebToken === undefined) appleWebToken = await readJsonIfExists(APPLE_DEV_TOKEN_CACHE).catch(() => null);
   if (isReusableAppleWebToken(appleWebToken)) return appleWebToken.token;
-  const home = await fetch(APPLE_MUSIC_WEB_URL, {
+  const home = await (options.fetchImpl || fetch)(APPLE_MUSIC_WEB_URL, {
+    redirect: 'error',
     signal: AbortSignal.timeout(20000),
     headers: {
       accept: 'text/html,*/*',
@@ -348,7 +308,8 @@ export async function getAppleWebToken() {
     .find(Boolean);
   if (!scriptPath) throw new Error('Apple Music web token script not found');
   const scriptUrl = new URL(scriptPath, APPLE_MUSIC_WEB_URL);
-  const script = await fetch(scriptUrl, {
+  const script = await (options.fetchImpl || fetch)(scriptUrl, {
+    redirect: 'error',
     signal: AbortSignal.timeout(20000),
     headers: {
       accept: 'application/javascript,*/*',
@@ -385,7 +346,6 @@ const AMP_ORIGIN = APPLE_WEB_API_URL;
 const LIBRARY = '/v1/me/library/playlists';
 
 async function appleLibraryPages(musicUserToken, endpoint, options) {
-  const token = await getAppleWebToken();
   const seen = new Set();
   const rows = [];
   let expectedTotal = 0;
@@ -395,22 +355,7 @@ async function appleLibraryPages(musicUserToken, endpoint, options) {
   while (next) {
     if (next.origin !== AMP_ORIGIN || next.pathname !== pathname || seen.has(next.href)) throw new Error('Apple 分页地址异常。');
     seen.add(next.href);
-    const response = await (options.fetchImpl || fetch)(next.href, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'music-user-token': musicUserToken,
-        origin: 'https://music.apple.com',
-        referer: 'https://music.apple.com/',
-        'accept-language': 'zh-CN,zh;q=0.9',
-      },
-      signal: AbortSignal.timeout(20000), redirect: 'error',
-    });
-    if (!response.ok) {
-      const expired = [401, 403].includes(response.status);
-      if (expired) appleWebToken = null;
-      throw Object.assign(new Error(`Apple Music HTTP ${response.status}`), { expired });
-    }
+    const response = await appleRequest(next.href, options, musicUserToken);
     const page = await response.json().catch(() => { throw new Error('Apple Music 分页无法解析。'); });
     if (!Array.isArray(page?.data) || page.errors?.length) throw new Error('Apple Music 分页不完整。');
     rows.push(...page.data);
@@ -466,12 +411,12 @@ export async function fetchAppleLikedViaHttp(musicUserToken, options = {}) {
   return { ...snapshot, playlistId, method: 'musickit-api' };
 }
 
-async function searchItunesTracks(keyword, limit) {
+async function searchItunesTracks(keyword, limit, options) {
   let lastError = null;
   let emptyResult = null;
   for (const term of itunesFallbackTerms(keyword)) {
     try {
-      const result = await fetchItunesTracks(term, limit);
+      const result = await fetchItunesTracks(term, limit, options);
       if (result.songs.length || !emptyResult) emptyResult = result;
       if (result.songs.length) return result;
     } catch (error) {
@@ -483,14 +428,15 @@ async function searchItunesTracks(keyword, limit) {
   throw lastError || new Error('Apple iTunes search failed');
 }
 
-async function fetchItunesTracks(keyword, limit) {
+async function fetchItunesTracks(keyword, limit, { storefront, fetchImpl = fetch }) {
   const url = new URL(ITUNES_SEARCH_URL);
   url.searchParams.set('term', keyword);
   url.searchParams.set('media', 'music');
   url.searchParams.set('entity', 'song');
-  url.searchParams.set('country', 'US');
+  url.searchParams.set('country', storefront.toUpperCase());
   url.searchParams.set('limit', String(limit));
-  const response = await fetch(url, {
+  const response = await fetchImpl(url, {
+    redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: {
       accept: 'application/json,text/plain,*/*',
       'user-agent': 'curl/8.0',
@@ -501,7 +447,7 @@ async function fetchItunesTracks(keyword, limit) {
   }
   const payload = await response.json();
   return {
-    storefront: 'us',
+    storefront,
     source: 'itunes',
     songs: (payload.results || [])
       .filter((item) => item.wrapperType === 'track' && item.kind === 'song' && item.trackId)
@@ -556,7 +502,7 @@ async function throttleAppleSearch() {
 }
 
 function isAppleRateLimitError(error) {
-  return /HTTP (403|429)|rate.?limit|too many/i.test(error?.message || String(error || ''));
+  return /HTTP 429|rate.?limit|too many/i.test(error?.message || String(error || ''));
 }
 
 function sleep(ms) {
@@ -594,48 +540,25 @@ export async function getAppleCatalogCacheStats() {
   };
 }
 
-export async function createApplePlaylist(options = {}) {
-  const name = String(options.name || '').trim();
-  if (!name) throw new Error('Apple playlist name is required');
-  const result = await runAppleMusicKitTask(createApplePlaylistTask, {
-    name,
-    description: String(options.description || '').trim(),
-    isPublic: Boolean(options.isPublic),
-  }, 60000);
-  const playlist = result.playlist || {};
-  return {
-    id: playlist.id || '',
-    name: playlist.name || name,
-  };
-}
-
-export async function addAppleTracksToPlaylist(playlistId, trackIds, options = {}) {
-  const id = String(playlistId || '').trim();
-  if (!id) throw new Error('Apple playlist id is required');
-  const ids = unique(trackIds);
-  const batches = [];
-  let accepted = 0;
-  const batchSize = Math.min(100, Math.max(1, Number(options.batchSize || DEFAULT_BATCH_SIZE)));
-  for (const chunk of chunkArray(ids, batchSize)) {
-    const result = await runAppleMusicKitTask(addApplePlaylistTracksTask, {
-      playlistId: id,
-      ids: chunk,
-    }, 60000);
-    batches.push(result);
-    if (isAcceptedWriteStatus(result.status)) accepted += chunk.length;
-  }
-  return writeResult(ids, accepted, batches);
-}
-
 export async function addAppleTracksToFavorites(trackIds, options = {}) {
   const ids = unique(trackIds);
   const batches = [];
   let accepted = 0;
-  const batchSize = Math.min(100, Math.max(1, Number(options.batchSize || DEFAULT_BATCH_SIZE)));
+  const token = options.musicUserToken?.trim();
+  if (!token) throw new Error('缺少 Apple Music 用户令牌 (musicUserToken)。');
+  const batchSize = Math.min(25, Math.max(1, Math.floor(Number(options.batchSize) || DEFAULT_BATCH_SIZE)));
   for (const chunk of chunkArray(ids, batchSize)) {
-    const result = await runAppleMusicKitTask(addAppleFavoritesTask, { ids: chunk }, 60000);
-    batches.push(result);
-    if (isAcceptedWriteStatus(result.status)) accepted += chunk.length;
+    const url = new URL(`${APPLE_WEB_API_URL}/v1/me/favorites`);
+    url.search = new URLSearchParams({ 'ids[songs]': chunk.join(','), l: 'zh-Hans-CN', platform: 'web' });
+    try {
+      const { status } = await appleRequest(url, options, token, 'POST');
+      if (!isAcceptedWriteStatus(status)) throw new Error(`Apple Music HTTP ${status}`);
+      batches.push({ status, requested: chunk.length, ids: chunk });
+      accepted += chunk.length;
+    } catch (error) {
+      if (!accepted) throw error;
+      return { ...writeResult(ids, accepted, batches), submitted: accepted + chunk.length, error: 'Apple Music 后续批次写入失败。' };
+    }
   }
   return writeResult(ids, accepted, batches);
 }
@@ -674,6 +597,7 @@ function writeResult(ids, accepted, batches) {
     added: accepted,
     alreadyPresent: 0,
     verified: false,
+    pendingVerification: accepted > 0,
     missingIds: [],
     alreadyPresentIds: [],
     missingTracks: [],
@@ -775,118 +699,33 @@ function isReusableCatalogEntry(entry, limit) {
   );
 }
 
-async function searchAppleCatalogTask({ query, limit }) {
-  const compactSong = (song) => {
-    const attrs = song.attributes || {};
-    return {
-      id: song.id,
-      type: song.type,
-      attributes: {
-        name: attrs.name || '',
-        artistName: attrs.artistName || '',
-        albumName: attrs.albumName || '',
-        durationInMillis: attrs.durationInMillis || 0,
-        isrc: attrs.isrc || '',
-        artwork: attrs.artwork?.url ? { url: attrs.artwork.url } : null,
-        previews: Array.isArray(attrs.previews)
-          ? attrs.previews.filter((item) => item?.url).slice(0, 1).map((item) => ({ url: item.url }))
-          : [],
-      },
-    };
-  };
-  const resolveStorefront = async (music) => {
-    try {
-      const response = await music.api.music('/v1/me/storefront', { platform: 'web' });
-      const storefront = response?.data?.data?.[0]?.id || response?.json?.data?.[0]?.id;
-      if (storefront) return storefront;
-    } catch {
-      // Fall through to configured storefront.
-    }
-    return music.storefrontId || music.storefront?.id || 'us';
-  };
-  const music = window.MusicKit?.getInstance?.();
-  if (!music?.api?.music) return { error: 'Apple MusicKit is not ready. Open and sign in to Apple Music first.' };
-  if (!music.isAuthorized) return { error: 'Apple Music is not authorized. Sign in to Apple Music first.' };
+export function selectAppleFavoritePlaylist(items = []) {
+  const normalizeName = (value) => String(value || '')
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·・_\-]+/gu, ' ');
+  const favoriteNames = new Set([
+    'favorite songs',
+    'favourite songs',
+    '喜爱歌曲',
+    '喜爱的歌曲',
+    '我喜欢的歌曲',
+    '喜欢的歌曲',
+  ].map(normalizeName));
 
-  const storefront = await resolveStorefront(music);
-  const response = await music.api.music(`/v1/catalog/${storefront}/search`, {
-    term: query,
-    types: 'songs',
-    limit: String(limit),
-    l: document.documentElement.lang || 'zh-Hans-CN',
-    platform: 'web',
-  });
-  if (response.status >= 400) {
-    return { error: `Apple catalog search failed: HTTP ${response.status}` };
-  }
-  const songs = response?.data?.results?.songs?.data
-    || response?.json?.results?.songs?.data
-    || [];
+  const item = Array.isArray(items)
+    ? items.find((candidate) => favoriteNames.has(normalizeName(candidate?.attributes?.name)))
+    : null;
+  if (!item?.id) return null;
+
+  const catalog = item.relationships?.catalog?.data?.find((candidate) => candidate?.id)
+    || item.relationships?.catalog?.data?.[0]
+    || null;
   return {
-    storefront,
-    songs: songs.map(compactSong),
+    name: String(item.attributes?.name || 'Favorite Songs'),
+    playlistId: String(item.id),
+    playlistType: String(item.type || 'library-playlists'),
+    catalogId: String(catalog?.id || item.attributes?.playParams?.catalogId || ''),
   };
-}
-
-async function createApplePlaylistTask({ name, description, isPublic }) {
-  const music = window.MusicKit?.getInstance?.();
-  if (!music?.api?.music) return { error: 'Apple MusicKit is not ready. Open and sign in to Apple Music first.' };
-  if (!music.isAuthorized) return { error: 'Apple Music is not authorized. Sign in to Apple Music first.' };
-  const body = {
-    attributes: {
-      name,
-      description,
-      isPublic,
-    },
-  };
-  const response = await music.api.music('/v1/me/library/playlists', {
-    l: document.documentElement.lang || 'zh-Hans-CN',
-    platform: 'web',
-  }, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (response.status >= 400) return { error: `Apple playlist create failed: HTTP ${response.status}` };
-  const item = response?.data?.data?.[0] || response?.json?.data?.[0] || {};
-  return {
-    status: response.status,
-    playlist: {
-      id: item.id || '',
-      name: item.attributes?.name || name,
-    },
-  };
-}
-
-async function addApplePlaylistTracksTask({ playlistId, ids }) {
-  const music = window.MusicKit?.getInstance?.();
-  if (!music?.api?.music) return { error: 'Apple MusicKit is not ready. Open and sign in to Apple Music first.' };
-  if (!music.isAuthorized) return { error: 'Apple Music is not authorized. Sign in to Apple Music first.' };
-  const response = await music.api.music(`/v1/me/library/playlists/${playlistId}/tracks`, {
-    l: document.documentElement.lang || 'zh-Hans-CN',
-    platform: 'web',
-  }, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      data: ids.map((id) => ({ id, type: 'songs' })),
-    }),
-  });
-  if (response.status >= 400) return { error: `Apple playlist add failed: HTTP ${response.status}` };
-  return { status: response.status, requested: ids.length };
-}
-
-async function addAppleFavoritesTask({ ids }) {
-  const music = window.MusicKit?.getInstance?.();
-  if (!music?.api?.music) return { error: 'Apple MusicKit is not ready. Open and sign in to Apple Music first.' };
-  if (!music.isAuthorized) return { error: 'Apple Music is not authorized. Sign in to Apple Music first.' };
-  const response = await music.api.music('/v1/me/favorites', {
-    'ids[songs]': ids.join(','),
-    l: document.documentElement.lang || 'zh-Hans-CN',
-    platform: 'web',
-  }, {
-    method: 'POST',
-  });
-  if (response.status >= 400) return { error: `Apple favorites add failed: HTTP ${response.status}` };
-  return { status: response.status, requested: ids.length };
 }

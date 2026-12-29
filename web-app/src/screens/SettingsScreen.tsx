@@ -1,8 +1,11 @@
 import {
   Archive,
+  ArrowLeftRight,
+  ArrowRight,
   Bell,
   Bot,
   CalendarClock,
+  CheckCircle2,
   ExternalLink,
   Info,
   LoaderCircle,
@@ -29,6 +32,7 @@ import {
   saveAiProviderConfig,
   saveAutoSyncSettings,
   saveBarkSettings,
+  saveSyncMode,
   testAiProviderConnection,
   testBarkNotification,
 } from '../api/client';
@@ -39,6 +43,7 @@ import type {
   ReleaseCheckResult,
   SyncBackupRestoreResult,
   SyncBackupSummary,
+  SyncModeId,
 } from '../api/types';
 import { StatusPill } from '../components/MusicVisuals';
 import { errorMessage, formatAbsoluteTime, formatCount, formatRelativeTime } from '../utils/format';
@@ -46,6 +51,7 @@ import { errorMessage, formatAbsoluteTime, formatCount, formatRelativeTime } fro
 interface SettingsScreenProps {
   appState: AppStateSummary | null;
   onRefresh: () => Promise<void>;
+  onModeChanged?: () => Promise<void>;
   onProgressStart: () => void;
   onLogout: () => void;
 }
@@ -67,9 +73,17 @@ declare const __APP_VERSION__: string;
 export function SettingsScreen({
   appState,
   onRefresh,
+  onModeChanged,
   onProgressStart,
   onLogout,
 }: SettingsScreenProps) {
+  // ---- Section 0: Sync Direction & Strategy ----
+  const [modeBusy, setModeBusy] = useState(false);
+  const [modeMessage, setModeMessage] = useState('');
+  const [modeError, setModeError] = useState('');
+  const currentMode: SyncModeId = appState?.currentMode === 'canonical_mirror' ? 'canonical_mirror' : 'union_convergence';
+  const isBidirectional = currentMode === 'union_convergence';
+
   // ---- Section 1: Auto Sync ----
   const [autoEnabled, setAutoEnabled] = useState(false);
   const [intervalMinutes, setIntervalMinutes] = useState(60);
@@ -149,6 +163,33 @@ export function SettingsScreen({
     ]);
   }
 
+  async function handleSelectMode(nextMode: SyncModeId) {
+    if (modeBusy || nextMode === currentMode) return;
+    setModeBusy(true);
+    setModeError('');
+    setModeMessage('');
+    try {
+      const res = await saveSyncMode(nextMode);
+      if (onModeChanged) await onModeChanged();
+      else await onRefresh();
+      await fetchAutoSyncState().then((autoRes) => {
+        const a = autoRes.automation;
+        setAutoEnabled(a.enabled);
+        setIntervalMinutes(a.intervalMinutes || 60);
+        setAutoExecuteAdditions(a.autoExecuteAdditions);
+        setPreferHighQuality(a.preferHighQuality);
+        setAiAutoResolveEnabled(a.aiAutoResolveEnabled);
+        setAiAutoResolveConsent(a.aiAutoResolveConsent);
+        setAiAutoResolveMinConfidence(a.aiAutoResolveMinConfidence || 0.92);
+      }).catch(() => undefined);
+      setModeMessage(res.message || '已切换同步策略，旧预览已重置。');
+    } catch (err) {
+      setModeError(errorMessage(err));
+    } finally {
+      setModeBusy(false);
+    }
+  }
+
   async function handleSaveAutoSync() {
     if (aiAutoResolveEnabled && !aiAutoResolveConsent) {
       setAutoError('启用 AI 自动裁决灰区前，请先勾选授权说明。');
@@ -161,7 +202,7 @@ export function SettingsScreen({
       await saveAutoSyncSettings({
         enabled: autoEnabled,
         intervalMinutes,
-        targets: ['qq'],
+        targets: appState?.currentMode === 'union_convergence' ? ['qq', 'apple'] : ['qq'],
         autoExecuteAdditions,
         preferHighQuality,
         aiAutoResolveEnabled,
@@ -340,13 +381,75 @@ export function SettingsScreen({
 
   return (
     <section className="settings-screen" data-testid="react-settings-screen">
+      {/* Top Full-Width Section: Sync Direction & Strategy */}
+      <article className="surface-card settings-card mode-switcher-section">
+        <header className="card-header compact">
+          <div>
+            <h2><ArrowLeftRight size={18} />同步方向与策略</h2>
+            <p>切换后立即生效，并自动重置旧的差异预览。</p>
+          </div>
+          <StatusPill tone={isBidirectional ? 'success' : 'neutral'}>
+            {isBidirectional ? '双向红心 · 只增不删' : 'Apple → QQ 单向镜像'}
+          </StatusPill>
+        </header>
+
+        <div className="mode-card-grid">
+          <button
+            aria-pressed={currentMode === 'union_convergence'}
+            className={currentMode === 'union_convergence' ? 'mode-card active' : 'mode-card'}
+            data-testid="sync-mode-union"
+            disabled={modeBusy}
+            onClick={() => void handleSelectMode('union_convergence')}
+            type="button"
+          >
+            <div className="mode-card-head">
+              <span className="mode-card-title">
+                <ArrowLeftRight size={16} />
+                <strong>双向红心同步 · 只增不删（推荐）</strong>
+              </span>
+              {currentMode === 'union_convergence' ? <CheckCircle2 className="mode-check" size={17} /> : null}
+            </div>
+            <p>
+              Apple 新增按最高音质写入 QQ「我喜欢」，ET5T 车机 QQ 新收藏自动写回 Apple「喜爱歌曲」，两边永不自动删除。
+            </p>
+          </button>
+
+          <button
+            aria-pressed={currentMode === 'canonical_mirror'}
+            className={currentMode === 'canonical_mirror' ? 'mode-card active' : 'mode-card'}
+            data-testid="sync-mode-canonical"
+            disabled={modeBusy}
+            onClick={() => void handleSelectMode('canonical_mirror')}
+            type="button"
+          >
+            <div className="mode-card-head">
+              <span className="mode-card-title">
+                <ArrowRight size={16} />
+                <strong>Apple → QQ 单向镜像</strong>
+              </span>
+              {currentMode === 'canonical_mirror' ? <CheckCircle2 className="mode-check" size={17} /> : null}
+            </div>
+            <p>
+              以 Apple Music 为基准单向同步到 QQ 音乐，QQ 多余曲目进入「取消红心」人工确认。
+            </p>
+          </button>
+        </div>
+
+        {modeError ? <p className="inline-feedback error compact" role="alert">{modeError}</p> : null}
+        {!modeError && modeMessage ? <p className="inline-feedback success compact" role="status">{modeMessage}</p> : null}
+      </article>
+
       <div className="settings-grid">
         {/* Card 1: Auto Sync & Quality */}
         <article className="surface-card settings-card">
           <header className="card-header compact">
             <div>
               <h2><CalendarClock size={18} />全自动同步与车机音质</h2>
-              <p>定时刷新两端曲库并自动同步高置信新增，取消红心永不自动删除。</p>
+              <p>
+                {isBidirectional
+                  ? '定时双向刷新曲库并自动补齐高置信新增，两边永不自动删除。'
+                  : '定时刷新两端曲库并自动同步高置信新增，取消红心永不自动删除。'}
+              </p>
             </div>
             <StatusPill tone={autoEnabled ? 'success' : 'neutral'}>
               {autoEnabled ? '已启用' : '已暂停'}
@@ -357,7 +460,11 @@ export function SettingsScreen({
             <label className="toggle-row">
               <div>
                 <strong>启用定时自动同步</strong>
-                <small>在后台按固定频率执行 Apple Music → QQ 音乐检查与同步</small>
+                <small>
+                  {isBidirectional
+                    ? '在后台按固定频率执行 Apple Music ↔ QQ 音乐双向检查与补齐'
+                    : '在后台按固定频率执行 Apple Music → QQ 音乐检查与同步'}
+                </small>
               </div>
               <input
                 checked={autoEnabled}
@@ -381,7 +488,11 @@ export function SettingsScreen({
             <label className="toggle-row">
               <div>
                 <strong>自动写入高置信新增</strong>
-                <small>命中正式录音且可播放时直接加入 QQ「我喜欢」</small>
+                <small>
+                  {isBidirectional
+                    ? '命中正式录音时自动双向补齐到对应平台的喜欢歌单'
+                    : '命中正式录音且可播放时直接加入 QQ「我喜欢」'}
+                </small>
               </div>
               <input
                 checked={autoExecuteAdditions}
@@ -393,7 +504,7 @@ export function SettingsScreen({
             <label className="toggle-row">
               <div>
                 <strong>ET5T 高音质优先</strong>
-                <small>优先选择杜比全景声 / 母带 / Hi-Res / 无损版本并自动拦截灰歌</small>
+                <small>QQ 侧优先选择杜比/Hi-Res/母带/FLAC 无损版本</small>
               </div>
               <input
                 checked={preferHighQuality}

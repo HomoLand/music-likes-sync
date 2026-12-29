@@ -4,6 +4,7 @@ import { formatCount } from '../utils/format';
 interface PreviewBucketTabsProps {
   buckets: PreviewBucketSummary[];
   activeTab: ReviewTabId;
+  isBidirectional?: boolean;
   qualityAlertCount?: number;
   onChange: (tab: ReviewTabId) => void;
 }
@@ -19,12 +20,16 @@ const TAB_CONFIG: Array<{ id: ReviewTabId; label: string }> = [
 export function PreviewBucketTabs({
   buckets,
   activeTab,
+  isBidirectional = false,
   qualityAlertCount,
   onChange,
 }: PreviewBucketTabsProps) {
+  const mayDeleteCount = buckets.find((item) => item.id === 'may_delete')?.count || 0;
+  const visibleTabs = TAB_CONFIG.filter((tab) => !(tab.id === 'may_delete' && isBidirectional && mayDeleteCount === 0));
+
   return (
     <div className="review-tabs" role="tablist" aria-label="曲目复核分类">
-      {TAB_CONFIG.map((tab) => {
+      {visibleTabs.map((tab) => {
         const isQuality = tab.id === 'quality_audit';
         const bucket = buckets.find((item) => item.id === tab.id);
         const count = isQuality ? qualityAlertCount : bucket?.count;

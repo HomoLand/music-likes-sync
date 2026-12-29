@@ -6,7 +6,6 @@ import type {
   AiExplainResult,
   AiProviderConfig,
   AiProviderTestResult,
-  AppleConnectionResult,
   AppleTokenResult,
   AppStateSummary,
   AuthSessionState,
@@ -15,8 +14,8 @@ import type {
   AutoSyncSummary,
   BarkSettings,
   BarkTestResult,
-  BrowserConnectionStatus,
   ConnectionActionResult,
+  ConnectionPollStatus,
   DeleteConfirmationResult,
   IdentityDecisionAction,
   IdentityDecisionResult,
@@ -26,10 +25,10 @@ import type {
   PreviewBucketId,
   PreviewBucketSummary,
   PreviewTrackItem,
-  QQBrowserLoginResult,
   QQHealthResult,
   QQPlaylistSummary,
   QQPlaylistsResult,
+  QQQrCheckResult,
   QQQrSession,
   QualityAuditResult,
   QualityAuditTrack,
@@ -45,6 +44,8 @@ import type {
   SyncBackupSummary,
   SyncCheckResult,
   SyncExecutionResult,
+  SyncModeId,
+  SyncModeResult,
   SyncPreviewDetails,
   SyncProgressState,
   TombstoneAction,
@@ -63,7 +64,17 @@ export class AuthRequiredError extends Error {
   }
 }
 
-const DEFAULT_TARGETS: PlatformKey[] = ['qq'];
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status: number, code = '') {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 const PLATFORM_LABELS: Record<PlatformKey, string> = {
   apple: 'Apple Music',
@@ -176,16 +187,6 @@ export async function importAppleLibrary(input: {
   return { message: stringValue(payload.message || unwrapData(payload).message) || 'Apple Music 曲库已导入。' };
 }
 
-export async function startAppleConnection(): Promise<AppleConnectionResult> {
-  const payload = await jsonRequest('/api/apple/connect/start', 'POST', {}, '启动 Apple 浏览器连接失败');
-  return normalizeAppleConnectionResult(payload);
-}
-
-export async function checkAppleConnection(): Promise<AppleConnectionResult> {
-  const payload = await jsonRequest('/api/apple/connect/check', 'POST', {}, '检查 Apple 连接状态失败');
-  return normalizeAppleConnectionResult(payload);
-}
-
 // ---------------- QQ Music Connections ----------------
 
 export async function startQQQrLogin(options: { force?: boolean } = {}): Promise<QQQrSession> {
@@ -193,7 +194,7 @@ export async function startQQQrLogin(options: { force?: boolean } = {}): Promise
   const data = unwrapData(payload);
   const qr = isRecord(payload.qr) ? payload.qr : (isRecord(data.qr) ? data.qr : {});
   const images = isRecord(qr.images) ? qr.images : {};
-  const status = normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message);
+  const status = normalizeConnectionPollStatus(payload.status ?? data.status, payload.message ?? data.message);
   return {
     key: stringValue(qr.key),
     images: {
@@ -206,40 +207,12 @@ export async function startQQQrLogin(options: { force?: boolean } = {}): Promise
   };
 }
 
-export async function checkQQQrLogin(key: string): Promise<QQBrowserLoginResult> {
+export async function checkQQQrLogin(key: string): Promise<QQQrCheckResult> {
   const payload = await jsonRequest('/api/qq/qr/check', 'POST', { key }, '检查 QQ 扫码状态失败');
   const data = unwrapData(payload);
   return {
     message: stringValue(payload.message || data.message) || '正在等待 QQ 音乐扫码确认。',
-    status: normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message),
-  };
-}
-
-export async function openQQBrowserLogin(): Promise<QQBrowserLoginResult> {
-  const payload = await jsonRequest('/api/qq/browser/open', 'POST', {}, '打开 QQ 登录窗口失败');
-  return { message: stringValue(payload.message || unwrapData(payload).message) || 'QQ 音乐登录窗口已打开。' };
-}
-
-export async function checkQQBrowserLogin(): Promise<QQBrowserLoginResult> {
-  const payload = await jsonRequest('/api/qq/browser/check', 'POST', {}, '检查 QQ 登录状态失败');
-  const data = unwrapData(payload);
-  const status = isRecord(payload.status) ? payload.status : (isRecord(data.status) ? data.status : {});
-  const credential = isRecord(payload.qqCookie) ? payload.qqCookie : null;
-  return {
-    message: stringValue(payload.message || status.message) || '正在等待 QQ 音乐登录。',
-    status: {
-      code: stringValue(status.code),
-      message: stringValue(status.message),
-      done: Boolean(status.done),
-      waiting: Boolean(status.waiting),
-    },
-    credential: credential
-      ? {
-        fieldCount: numberValue(credential.count),
-        hasAccount: Boolean(credential.hasUin),
-        writeReady: Boolean(credential.hasKey),
-      }
-      : null,
+    status: normalizeConnectionPollStatus(payload.status ?? data.status, payload.message ?? data.message),
   };
 }
 
@@ -280,36 +253,50 @@ export async function refreshQQSnapshot(): Promise<ConnectionActionResult> {
   return { message: stringValue(payload.message || unwrapData(payload).message) || 'QQ 音乐曲库已刷新。' };
 }
 
-// ---------------- Sync Check & Review ----------------
+// ---------------- Sync Mode, Check & Review ----------------
+
+export async function saveSyncMode(mode: SyncModeId): Promise<SyncModeResult> {
+  const payload = await jsonRequest('/api/sync/mode', 'POST', { mode }, '切换同步策略失败');
+  const data = unwrapData(payload);
+  const resolvedMode: SyncModeId = normalizeSyncModeId(
+    isRecord(data.syncMode) ? data.syncMode.id : (data.mode ?? mode),
+  );
+  return {
+    mode: resolvedMode,
+    message: stringValue(payload.message || data.message) || '已切换同步策略，旧预览已重置。',
+  };
+}
 
 export async function runSyncCheck(options: {
-  policy?: string;
+  policy?: SyncModeId;
+  mode?: SyncModeId;
   targets?: PlatformKey[];
 } = {}): Promise<SyncCheckResult> {
-  const targets = options.targets || DEFAULT_TARGETS;
-  const payload = await jsonRequest('/api/sync/check', 'POST', {
-    policy: options.policy || 'canonical_mirror',
-    mode: options.policy || 'canonical_mirror',
-    platforms: ['apple', ...targets],
-    targets,
+  const body: Record<string, unknown> = {
     deletionPolicy: 'ask',
     threshold: 0.82,
     reviewThreshold: 0.68,
-  }, '生成同步预览失败');
+  };
+  if (options.policy) body.policy = options.policy;
+  if (options.mode) body.mode = options.mode;
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/sync/check', 'POST', body, '生成同步预览失败');
   const data = unwrapData(payload);
   const buckets = bucketsFromCounts(data.counts);
+  const mode = normalizeSyncModeId(data.mode ?? data.policy);
   return {
     previewId: stringValue(data.previewId),
     generatedAt: stringValue(data.generatedAt),
-    mode: 'canonical_mirror',
+    mode,
     buckets,
-    nextAction: nextActionForBuckets(buckets),
+    nextAction: nextActionForBuckets(buckets, '', mode),
   };
 }
 
 export async function fetchSyncPreview(options: {
   previewId?: string;
   bucket?: PreviewBucketId | 'all';
+  target?: PlatformKey | '';
   limit?: number;
   cursor?: string | null;
 } = {}): Promise<SyncPreviewDetails> {
@@ -319,6 +306,7 @@ export async function fetchSyncPreview(options: {
   });
   if (options.previewId) params.set('previewId', options.previewId);
   if (options.cursor) params.set('cursor', options.cursor);
+  if (options.target === 'qq' || options.target === 'apple') params.set('target', options.target);
   const response = await fetch(`/api/sync/preview?${params}`, { cache: 'no-store' });
   const payload = await readCheckedResponse(response, '读取同步预览失败');
   return normalizePreviewDetails(unwrapData(payload), options.bucket || 'needs_confirmation');
@@ -380,15 +368,16 @@ export async function resolveAdditions(options: {
   previewLimit?: number;
   refresh?: boolean;
 } = {}): Promise<ResolveAdditionsResult> {
-  const payload = await jsonRequest('/api/sync/resolve-additions', 'POST', {
-    targets: options.targets || DEFAULT_TARGETS,
+  const body: Record<string, unknown> = {
     operationIds: options.operationIds,
     bucket: options.bucket || 'needs_confirmation',
     resolveLimit: options.resolveLimit || 50,
     searchLimit: options.searchLimit || 12,
     refresh: options.refresh === true,
     previewLimit: options.previewLimit || 30,
-  }, '查找 QQ 音乐候选失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/sync/resolve-additions', 'POST', body, '查找目标平台候选失败');
   const data = unwrapData(payload);
   return {
     preview: normalizePreviewDetails(data, options.bucket || 'needs_confirmation'),
@@ -473,14 +462,24 @@ export async function applyTombstoneDecision(options: {
 
 export async function executeAdditions(options: {
   targets?: PlatformKey[];
+  previewId?: string;
+  operationIds?: string[];
   dryRun: boolean;
 }): Promise<SyncExecutionResult> {
-  const payload = await jsonRequest('/api/sync/execute-additions', 'POST', {
-    targets: options.targets || DEFAULT_TARGETS,
+  const body: Record<string, unknown> = {
     dryRun: options.dryRun,
     force: false,
     refreshAfterWrite: !options.dryRun,
-  }, options.dryRun ? '模拟新增检查失败' : '同步新增到 QQ 音乐失败');
+  };
+  if (options.previewId) body.previewId = options.previewId;
+  if (options.operationIds?.length) body.operationIds = options.operationIds;
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest(
+    '/api/sync/execute-additions',
+    'POST',
+    body,
+    options.dryRun ? '模拟新增检查失败' : '执行新增同步失败',
+  );
   return normalizeSyncExecution(unwrapData(payload), options.dryRun);
 }
 
@@ -490,12 +489,13 @@ export async function confirmDeletions(options: {
   operationIds: string[];
   confirmed: boolean;
 }): Promise<DeleteConfirmationResult> {
-  const payload = await jsonRequest('/api/sync/confirm-deletions', 'POST', {
+  const body: Record<string, unknown> = {
     previewId: options.previewId,
-    targets: options.targets || DEFAULT_TARGETS,
     operationIds: options.operationIds,
     confirmed: options.confirmed,
-  }, '确认移除项失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/sync/confirm-deletions', 'POST', body, '确认移除项失败');
   const data = unwrapData(payload);
   return {
     confirmationId: stringValue(data.confirmationId),
@@ -511,15 +511,16 @@ export async function executeDeletions(options: {
   operationIds: string[];
   dryRun?: boolean;
 }): Promise<SyncExecutionResult> {
-  const payload = await jsonRequest('/api/sync/execute-deletions', 'POST', {
+  const body: Record<string, unknown> = {
     confirmationId: options.confirmationId,
     previewId: options.previewId,
-    targets: options.targets || DEFAULT_TARGETS,
     operationIds: options.operationIds,
     dryRun: Boolean(options.dryRun),
     force: false,
     refreshAfterWrite: !options.dryRun,
-  }, '执行移除失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/sync/execute-deletions', 'POST', body, '执行移除失败');
   return normalizeSyncExecution(unwrapData(payload), Boolean(options.dryRun));
 }
 
@@ -539,11 +540,12 @@ export async function fetchSyncBackups(): Promise<SyncBackupStateResult> {
 export async function createSyncBackup(options: {
   targets?: PlatformKey[];
 } = {}): Promise<SyncBackupCreateResult> {
-  const payload = await jsonRequest('/api/sync/backups', 'POST', {
-    targets: options.targets || DEFAULT_TARGETS,
+  const body: Record<string, unknown> = {
     refresh: true,
     reason: 'manual',
-  }, '创建恢复点失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/sync/backups', 'POST', body, '创建恢复点失败');
   const data = unwrapData(payload);
   return {
     backup: normalizeSyncBackup(data.backup),
@@ -558,14 +560,20 @@ export async function restoreSyncBackup(options: {
   dryRun: boolean;
   confirmText?: string;
 }): Promise<SyncBackupRestoreResult> {
-  const payload = await jsonRequest('/api/sync/backups/restore', 'POST', {
+  const body: Record<string, unknown> = {
     backupId: options.backupId,
-    targets: options.targets || DEFAULT_TARGETS,
     dryRun: options.dryRun,
     confirmText: options.confirmText || '',
     refresh: true,
     force: false,
-  }, options.dryRun ? '检查恢复差异失败' : '恢复歌曲失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest(
+    '/api/sync/backups/restore',
+    'POST',
+    body,
+    options.dryRun ? '检查恢复差异失败' : '恢复歌曲失败',
+  );
   const data = unwrapData(payload);
   const plan = isRecord(data.plan) ? data.plan : {};
   return {
@@ -600,10 +608,9 @@ export async function saveAutoSyncSettings(options: {
   aiAutoResolveConsent: boolean;
   aiAutoResolveMinConfidence: number;
 }): Promise<AutoSyncStateResult> {
-  const payload = await jsonRequest('/api/auto-sync', 'POST', {
+  const body: Record<string, unknown> = {
     enabled: options.enabled,
     intervalMinutes: options.intervalMinutes,
-    targets: options.targets || DEFAULT_TARGETS,
     autoExecuteAdditions: options.autoExecuteAdditions,
     preferHighQuality: options.preferHighQuality,
     aiAutoResolveEnabled: options.aiAutoResolveEnabled,
@@ -611,7 +618,9 @@ export async function saveAutoSyncSettings(options: {
     aiAutoResolveMinConfidence: options.aiAutoResolveMinConfidence,
     refreshApple: true,
     refreshTargets: true,
-  }, '保存自动同步设置失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/auto-sync', 'POST', body, '保存自动同步设置失败');
   return normalizeAutoSyncStateResult(unwrapData(payload));
 }
 
@@ -736,18 +745,20 @@ export async function testAiProviderConnection(): Promise<AiProviderTestResult> 
 
 export async function reviewAdditionCandidates(options: {
   operationIds?: string[];
+  targets?: PlatformKey[];
   limit?: number;
   bucket?: PreviewBucketId | 'all';
   previewLimit?: number;
 } = {}): Promise<ReviewAdditionsResult> {
-  const payload = await jsonRequest('/api/ai/additions/review', 'POST', {
+  const body: Record<string, unknown> = {
     consent: true,
     operationIds: options.operationIds,
-    targets: DEFAULT_TARGETS,
     limit: options.limit || 20,
     bucket: options.bucket || 'needs_confirmation',
     previewLimit: options.previewLimit || 30,
-  }, 'AI 复核失败');
+  };
+  if (options.targets?.length) body.targets = options.targets;
+  const payload = await jsonRequest('/api/ai/additions/review', 'POST', body, 'AI 复核失败');
   const data = unwrapData(payload);
   const summary = isRecord(data.summary) ? data.summary : {};
   return {
@@ -843,7 +854,11 @@ async function readCheckedResponse(response: Response, fallback: string): Promis
     throw new AuthRequiredError(stringValue(payload.message || payload.error) || '访问已过期，请重新输入口令。');
   }
   if (!response.ok || payload.ok === false) {
-    throw new Error(apiErrorMessage(payload, fallback));
+    throw new ApiRequestError(
+      apiErrorMessage(payload, fallback),
+      response.status,
+      stringValue(payload.code || unwrapData(payload).code),
+    );
   }
   return payload;
 }
@@ -871,10 +886,13 @@ function apiErrorMessage(payload: Record<string, unknown>, fallback: string): st
 // ---------------- Normalizers ----------------
 
 function normalizeAppState(data: Record<string, unknown>): AppStateSummary {
+  const syncModeObj = isRecord(data.syncMode) ? data.syncMode : {};
+  const currentMode: SyncModeId = syncModeObj.id === 'canonical_mirror' ? 'canonical_mirror' : 'union_convergence';
   const latestPreview = isRecord(data.latestPreview) ? data.latestPreview : (isRecord(data.preview) ? data.preview : {});
   const buckets = bucketsFromCounts(latestPreview.counts ?? latestPreview.buckets ?? data.counts);
+  const byTarget = normalizeByTarget(latestPreview.byTarget ?? data.byTarget);
   const platforms = normalizePlatforms(data.platforms);
-  const autoSync = normalizeAutoSyncSummary(isRecord(data.autoSync) ? data.autoSync : {});
+  const autoSync = normalizeAutoSyncSummary(isRecord(data.autoSync) ? data.autoSync : {}, currentMode);
   const rawActivity = arrayValue(data.recentActivity ?? data.activity).filter(isRecord);
   const recentActivity = rawActivity.map(normalizeActivityEntry).filter((item) => item.timestamp || item.title);
   const rawRun = isRecord(data.lastSyncRun) ? data.lastSyncRun : null;
@@ -888,12 +906,13 @@ function normalizeAppState(data: Record<string, unknown>): AppStateSummary {
 
   return {
     platforms,
-    currentMode: 'canonical_mirror',
+    currentMode,
     preview: {
       previewId: stringValue(latestPreview.previewId),
       generatedAt: stringValue(latestPreview.generatedAt),
       buckets,
-      nextAction: nextActionForBuckets(buckets, nextActionCode),
+      byTarget,
+      nextAction: nextActionForBuckets(buckets, nextActionCode, currentMode),
     },
     autoSync,
     recentActivity,
@@ -937,7 +956,9 @@ function normalizePlatforms(rawPlatforms: unknown): PlatformSummary[] {
       connectionMode: stringValue(raw.connectionMode || raw.authMode || raw.mode || raw.source),
       credentialPresent,
       tracks,
-      writable: Boolean(raw.writable ?? capabilities.write ?? (key === 'qq' && status === 'connected')),
+      writable: key === 'apple'
+        ? Boolean(raw.writable)
+        : Boolean(raw.writable ?? capabilities.write ?? (status === 'connected')),
       lastFetchedAt: stringValue(raw.lastFetchedAt || raw.fetchedAt || raw.updatedAt),
       lastHealthCheckAt: stringValue(raw.lastHealthCheckAt || raw.healthCheckedAt || raw.checkedAt),
       accountLabel: stringValue(raw.accountLabel || raw.uinMasked || raw.maskedUin || raw.uin),
@@ -945,6 +966,7 @@ function normalizePlatforms(rawPlatforms: unknown): PlatformSummary[] {
       tokenExpiresAt: stringValue(raw.tokenExpiresAt || raw.expiresAt),
       tokenSource: stringValue(raw.tokenSource),
       statusMessage: translateCode(stringValue(raw.statusMessage || raw.healthMessage || raw.message)),
+      storefront: key === 'apple' ? stringValue(raw.storefront || '') : undefined,
       qualitySummary: isRecord(qualityRaw) ? normalizeQualitySummary(qualityRaw) : null,
     };
   });
@@ -1002,14 +1024,19 @@ function normalizeActivityEntry(raw: Record<string, unknown>, index: number): Ac
   };
 }
 
-function normalizeAutoSyncSummary(raw: Record<string, unknown>): AutoSyncSummary {
+function normalizeAutoSyncSummary(
+  raw: Record<string, unknown>,
+  currentMode: SyncModeId = 'union_convergence',
+): AutoSyncSummary {
   const aiAuto = isRecord(raw.aiAutoResolve) ? raw.aiAutoResolve : {};
   const aiAutoBool = typeof raw.aiAutoResolve === 'boolean' ? raw.aiAutoResolve : Boolean(aiAuto.enabled);
+  const rawTargets = arrayValue(raw.targets).filter(isPlatformKey);
+  const defaultTargets: PlatformKey[] = currentMode === 'union_convergence' ? ['qq', 'apple'] : ['qq'];
   return {
     enabled: Boolean(raw.enabled),
     running: Boolean(raw.running),
     intervalMinutes: numberValue(raw.intervalMinutes) || 60,
-    targets: DEFAULT_TARGETS,
+    targets: rawTargets.length ? rawTargets : defaultTargets,
     autoExecuteAdditions: raw.autoExecuteAdditions !== false,
     preferHighQuality: raw.preferHighQuality !== false,
     aiAutoResolveEnabled: Boolean(raw.aiAutoResolveEnabled ?? aiAutoBool),
@@ -1069,12 +1096,16 @@ function normalizePreviewDetails(
 ): SyncPreviewDetails {
   const preview = isRecord(rawData.preview) ? rawData.preview : rawData;
   const bucket = (stringValue(preview.bucket || rawData.bucket || fallbackBucket || 'needs_confirmation') as PreviewBucketId | 'all');
+  const rawTarget = stringValue(preview.target ?? rawData.target);
+  const target: PlatformKey | '' = rawTarget === 'qq' || rawTarget === 'apple' ? rawTarget : '';
   return {
     previewId: stringValue(rawData.previewId || preview.previewId),
     generatedAt: stringValue(rawData.generatedAt || preview.generatedAt),
-    mode: 'canonical_mirror',
+    mode: normalizeSyncModeId(rawData.mode ?? preview.mode ?? rawData.policy ?? preview.policy),
     bucket,
+    target,
     buckets: bucketsFromCounts(rawData.counts || preview.counts),
+    byTarget: normalizeByTarget(rawData.byTarget ?? preview.byTarget),
     total: numberValue(preview.total ?? rawData.total),
     nextCursor: preview.nextCursor === null || rawData.nextCursor === null
       ? null
@@ -1082,6 +1113,25 @@ function normalizePreviewDetails(
     items: arrayValue(preview.items).filter(isRecord).map(normalizePreviewItem),
     addResolution: normalizeAddResolution(rawData.addResolution || preview.addResolution),
   };
+}
+
+function normalizeByTarget(raw: unknown): Partial<Record<PlatformKey, Record<string, number>>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<PlatformKey, Record<string, number>>> = {};
+  for (const key of ['qq', 'apple'] as PlatformKey[]) {
+    const entry = raw[key];
+    if (!isRecord(entry)) continue;
+    const counts: Record<string, number> = {};
+    for (const [bucketKey, value] of Object.entries(entry)) {
+      counts[bucketKey] = numberValue(value);
+    }
+    out[key] = counts;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function normalizeSyncModeId(raw: unknown): SyncModeId {
+  return raw === 'canonical_mirror' ? 'canonical_mirror' : 'union_convergence';
 }
 
 function bucketsFromCounts(rawCounts: unknown): PreviewBucketSummary[] {
@@ -1385,16 +1435,7 @@ function normalizeAiProviderConfig(data: Record<string, unknown>): AiProviderCon
   };
 }
 
-function normalizeAppleConnectionResult(payload: Record<string, unknown>): AppleConnectionResult {
-  const data = unwrapData(payload);
-  const status = normalizeBrowserConnectionStatus(payload.status ?? data.status, payload.message ?? data.message);
-  return {
-    message: stringValue(payload.message || data.message) || status.message,
-    status,
-  };
-}
-
-function normalizeBrowserConnectionStatus(raw: unknown, fallbackMessage?: unknown): BrowserConnectionStatus {
+function normalizeConnectionPollStatus(raw: unknown, fallbackMessage?: unknown): ConnectionPollStatus {
   const status = isRecord(raw) ? raw : {};
   return {
     code: stringValue(status.code),
@@ -1419,17 +1460,22 @@ function normalizeQQPlaylist(raw: Record<string, unknown>): QQPlaylistSummary {
   };
 }
 
-function nextActionForBuckets(buckets: PreviewBucketSummary[], serverAction = ''): string {
+function nextActionForBuckets(
+  buckets: PreviewBucketSummary[],
+  serverAction = '',
+  mode: SyncModeId = 'union_convergence',
+): string {
+  const addLabel = mode === 'union_convergence' ? '执行双向新增同步' : '同步新增到 QQ 音乐';
   const map: Record<string, string> = {
     review_confirmation: '处理待确认歌曲',
     confirm_deletions: '确认取消红心曲目',
-    execute_additions: '同步新增到 QQ 音乐',
+    execute_additions: addLabel,
     run_sync_check: '检查两端差异',
     up_to_date: '两端已对齐',
   };
   if (serverAction && map[serverAction]) return map[serverAction];
   if (buckets.some((b) => b.id === 'needs_confirmation' && b.count > 0)) return '处理待确认歌曲';
-  if (buckets.some((b) => b.id === 'will_add' && b.count > 0)) return '同步新增到 QQ 音乐';
+  if (buckets.some((b) => b.id === 'will_add' && b.count > 0)) return addLabel;
   if (buckets.some((b) => b.id === 'may_delete' && b.count > 0)) return '检查取消红心曲目';
   return '两端已对齐';
 }

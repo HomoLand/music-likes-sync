@@ -25,6 +25,7 @@ import type {
 } from '../api/types';
 import { AlbumArtwork, EvidenceChip, PlatformArtwork, QualityBadge, StatusPill } from './MusicVisuals';
 import {
+  directionLabel,
   errorMessage,
   evidenceTone,
   formatDurationMs,
@@ -289,6 +290,10 @@ export function VersionAuditionPanel({
   }
 
   const evidenceList = buildCleanEvidenceList(item);
+  const sourcePlatform: PlatformKey = item.sourcePlatforms[0] || 'apple';
+  const targetPlatform: PlatformKey = item.targetPlatforms[0] || (sourcePlatform === 'apple' ? 'qq' : 'apple');
+  const targetLabel = platformLabel(targetPlatform);
+  const sourceLabel = platformLabel(sourcePlatform);
   const canSearchMissing = item.action === 'add' && !item.candidateTarget && !item.resolvedTarget && !item.alternatives.length;
 
   return (
@@ -309,6 +314,9 @@ export function VersionAuditionPanel({
           <span>{item.artist}</span>
           {item.album ? <small>{item.album}</small> : null}
           <div className="inspector-badges">
+            <span className={`direction-badge ${targetPlatform === 'apple' ? 'to-apple' : 'to-qq'}`}>
+              {directionLabel(targetPlatform)}
+            </span>
             {typeof item.score === 'number' ? (
               <StatusPill tone={item.score >= 0.88 ? 'success' : item.score >= 0.72 ? 'warning' : 'danger'}>
                 匹配度 {Math.round(item.score * 100)}%
@@ -324,8 +332,12 @@ export function VersionAuditionPanel({
       {/* Missing candidate prompt */}
       {canSearchMissing ? (
         <div className="inspector-callout">
-          <strong>暂未命中 QQ 音乐候选</strong>
-          <p>可点击重新检索 QQ 音乐曲库，优先筛选无损 / 杜比 / 母带官方版本。</p>
+          <strong>暂未命中 {targetLabel} 候选</strong>
+          <p>
+            {targetPlatform === 'qq'
+              ? '可点击重新检索 QQ 音乐曲库，优先筛选无损 / 杜比 / 母带官方版本。'
+              : '可点击重新检索 Apple Music 目录，寻找匹配的正式录音版本。'}
+          </p>
           <button
             className="secondary-button"
             disabled={syncBusy}
@@ -432,7 +444,7 @@ export function VersionAuditionPanel({
                       type="button"
                     >
                       <RotateCcw size={13} />
-                      替换为 Apple 对应版
+                      替换为 {sourceLabel} 对应版
                     </button>
                   </div>
                 ) : null}
@@ -518,12 +530,17 @@ export function VersionAuditionPanel({
 
 function buildVersions(item: PreviewTrackItem): AuditionVersion[] {
   const list: AuditionVersion[] = [];
+  const sourcePlatform: PlatformKey = item.sourcePlatforms[0] || 'apple';
+  const targetPlatform: PlatformKey = item.targetPlatforms[0] || (sourcePlatform === 'apple' ? 'qq' : 'apple');
+  const sourceName = platformLabel(sourcePlatform);
+  const targetName = platformLabel(targetPlatform);
+
   if (item.sourceTrack) {
     list.push({
       key: `${item.id}:source`,
       role: 'source',
-      label: `${platformLabel('apple')} 源曲`,
-      platform: 'apple',
+      label: `${sourceName} 源曲`,
+      platform: sourcePlatform,
       track: item.sourceTrack,
       selected: false,
       canSelect: false,
@@ -543,8 +560,8 @@ function buildVersions(item: PreviewTrackItem): AuditionVersion[] {
     list.push({
       key: `${item.id}:${primaryRole}`,
       role: primaryRole,
-      label: primaryRole === 'target' ? 'QQ 音乐现有版本' : 'QQ 音乐首选候选',
-      platform: 'qq',
+      label: primaryRole === 'target' ? `${targetName} 现有版本` : `${targetName} 首选候选`,
+      platform: targetPlatform,
       track: primaryTarget,
       selected: accepted,
       canSelect: item.action === 'add' && primaryRole === 'candidate',
@@ -559,8 +576,8 @@ function buildVersions(item: PreviewTrackItem): AuditionVersion[] {
       key: `${item.id}:alt:${idx}`,
       role: 'alternative',
       alternativeIndex: idx,
-      label: `QQ 备选版本 ${idx + 1}`,
-      platform: 'qq',
+      label: `${targetName} 备选版本 ${idx + 1}`,
+      platform: targetPlatform,
       track: alt,
       selected,
       canSelect: item.action === 'add',

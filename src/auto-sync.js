@@ -8,7 +8,7 @@ export const AUTO_SYNC_MAX_SOURCE_AGE_MINUTES = 7 * 24 * 60;
 export const AUTO_SYNC_MAX_APPLE_DROP_RATIO = 0.25;
 export const AUTO_SYNC_MIN_APPLE_DROP_COUNT = 25;
 
-const TARGETS = new Set(['qq', 'netease']);
+const TARGETS = new Set(['qq', 'apple', 'netease']);
 
 export function defaultAutoSyncState(now = new Date().toISOString()) {
   return {
@@ -16,7 +16,7 @@ export function defaultAutoSyncState(now = new Date().toISOString()) {
     updatedAt: now,
     enabled: false,
     intervalMinutes: AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
-    targets: ['qq'],
+    targets: ['qq', 'apple'],
     aiAutoResolve: false,
     aiAutoResolveConsent: false,
     aiMinConfidence: 0.90,
@@ -102,7 +102,7 @@ export function nextAutoSyncRunAt(state, from = new Date().toISOString()) {
 }
 
 export function autoSyncRequiresBaseline(state, policy) {
-  return state?.requireBaseline !== false && String(policy || '').trim() !== 'canonical_mirror';
+  return state?.requireBaseline !== false && !['canonical_mirror', 'union_convergence'].includes(String(policy || '').trim());
 }
 
 export function isAutoSyncDue(state, now = new Date().toISOString()) {
@@ -234,11 +234,11 @@ export function assessAppleAutoSyncCapture(capture, reference = {}) {
 function normalizeTargets(value) {
   const list = Array.isArray(value) ? value : String(value || '').split(',');
   const targets = [...new Set(list.map((item) => String(item || '').trim().toLowerCase()).filter(Boolean))];
-  if (!targets.length) return ['qq'];
+  if (!targets.length) return ['qq', 'apple'];
   for (const target of targets) {
     if (!TARGETS.has(target)) throw new Error(`Unsupported auto-sync target: ${target}`);
   }
-  return ['qq', 'netease'].filter((target) => targets.includes(target));
+  return [...TARGETS].filter((target) => targets.includes(target));
 }
 
 function normalizeFutureTimestamp(value, now, intervalMinutes) {

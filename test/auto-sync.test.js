@@ -24,14 +24,14 @@ describe('auto-sync state', () => {
     assert.equal(state.enabled, false);
     assert.equal(state.autoExecuteAdditions, true);
     assert.equal(state.requireBaseline, true);
-    assert.deepEqual(state.targets, ['qq']);
+    assert.deepEqual(state.targets, ['qq', 'apple']);
     assert.equal(validateAutoSyncState(state).ok, true);
   });
 
   it('requires a baseline only for policies that depend on historical state', () => {
     assert.equal(autoSyncRequiresBaseline({ requireBaseline: true }, 'canonical_mirror'), false);
     assert.equal(autoSyncRequiresBaseline({ requireBaseline: true }, 'managed_bidirectional'), true);
-    assert.equal(autoSyncRequiresBaseline({ requireBaseline: true }, 'union_convergence'), true);
+    assert.equal(autoSyncRequiresBaseline({ requireBaseline: true }, 'union_convergence'), false);
     assert.equal(autoSyncRequiresBaseline({ requireBaseline: false }, 'managed_bidirectional'), false);
   });
 
@@ -64,9 +64,10 @@ describe('auto-sync state', () => {
     assert.equal(changed.nextRunAt, '2026-07-11T00:30:00.000Z');
   });
 
-  it('rejects Apple as a write target and secret-shaped state', () => {
+  it('accepts Apple and rejects unknown targets and secret-shaped state', () => {
+    assert.deepEqual(normalizeAutoSyncState({ targets: ['apple'] }).targets, ['apple']);
     assert.throws(
-      () => normalizeAutoSyncState({ enabled: true, targets: ['apple'] }, {}, { now: NOW }),
+      () => normalizeAutoSyncState({ enabled: true, targets: ['invalid'] }, {}, { now: NOW }),
       /Unsupported auto-sync target/,
     );
 

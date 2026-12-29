@@ -7,15 +7,37 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 
-async function localServer(t) {
+async function localServer(t, snapshots = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-http-'));
+  if (snapshots) {
+    await fs.mkdir(path.join(root, 'data'));
+    for (const platform of ['apple', 'qq']) {
+      const tracks = [{ id: platform, title: platform, artist: platform, durationMs: 180000 }];
+      await fs.writeFile(path.join(root, 'data', `${platform}.json`), JSON.stringify({ platform, tracks, method: 'musickit-api' }));
+    }
+  }
   const socket = net.createServer().listen(0, '127.0.0.1');
   await once(socket, 'listening');
   const { port } = socket.address();
   await new Promise((resolve) => socket.close(resolve));
   const app = new URL('../src/server.js', import.meta.url).href;
   const script = `
-    globalThis.fetch = async (url) => {
+    let exchanges = 0, probes = 0;
+    globalThis.fetch = async (url, init) => {
+      if (${snapshots}) console.error('unexpected-provider-call');
+      const { pathname } = new URL(url);
+      if (pathname === '/connect/qrconnect') return new Response('<img src="/connect/qrcode/fixture">');
+      if (pathname === '/connect/qrcode/fixture') return new Response('qr');
+      if (pathname === '/connect/l/qrconnect') return new Response("window.wx_errcode=405;window.wx_code='fixture';");
+      if (pathname.includes('getmyfav')) return Response.json({ code: ++probes === 1 ? 1000 : 0 });
+      if (pathname === '/cgi-bin/musicu.fcg') {
+        const body = JSON.parse(init.body);
+        if (body.req?.method === 'Login') {
+          if (++exchanges > 1) console.error('unexpected-provider-call');
+          return Response.json({ code: 0, req: { code: 0, data: { musicid: 42, musickey: 'private-fixture', refresh_key: 'private-fixture' } } });
+        }
+        if (body.req_0?.method === 'GetPlaylistByUin') return Response.json({ req_0: { code: 0, data: { v_playlist: [{ dirId: 201, dirName: 'Favorites' }] } } });
+      }
       if (String(url).includes('amp-api.music.apple.com')) {
         await new Promise(resolve => setTimeout(resolve, 650));
         return new Response('', { status: 401 });
@@ -35,7 +57,7 @@ async function localServer(t) {
   const closed = once(child, 'close');
   t.after(async () => {
     child.kill(); await closed; await fs.rm(root, { recursive: true, force: true });
-    assert.doesNotMatch(logs, /fixture-passphrase|private-fixture/);
+    assert.doesNotMatch(logs, /fixture-passphrase|private-fixture|unexpected-provider-call/);
   });
   await Promise.race([once(child.stdout, 'data'), closed.then(() => { throw new Error('Server exited early'); })]);
   return async (route, options = {}) => {
@@ -45,6 +67,54 @@ async function localServer(t) {
     return { status: response.status, cookie: response.headers.get('set-cookie'), ...JSON.parse(text) };
   };
 }
+
+test('QR capture remains retryable until QQ write probe and playlist check both pass', async (t) => {
+  const get = await localServer(t);
+  const headers = { authorization: 'Bearer fixture-passphrase', 'content-type': 'application/json' };
+  const post = (action, data) => get(`/api/qq/qr/${action}`, { method: 'POST', headers, body: JSON.stringify(data) });
+  const { qr } = await post('start', { force: true });
+  const key = qr.key;
+  assert.equal((await post('check', { key })).status.code, 'credential_verifying');
+  assert.equal((await get('/api/app/state', { headers })).data.validation.live.targets.qq.status, 'missing');
+  assert.equal((await post('check', { key })).status.code, 'cookie_ready');
+  assert.equal((await post('check', { key })).status.code, 'expired');
+  assert.equal((await post('start', {})).status.code, 'credential_ready');
+});
+
+test('HTTP mode is authoritative, invalidates preview and rejects stale executions before contacting providers', async (t) => {
+  const get = await localServer(t, true);
+  const headers = { authorization: 'Bearer fixture-passphrase', 'content-type': 'application/json' };
+  const post = (route, data) => get(route, { method: 'POST', headers, body: JSON.stringify(data) });
+  const before = (await post('/api/sync/check', { mode: 'canonical_mirror' })).data;
+  assert.equal(before.mode, 'union_convergence');
+  const page = (await get('/api/sync/preview?target=apple&limit=1', { headers })).data;
+  assert.equal(page.items[0].targetPlatform, 'apple');
+  assert.equal(page.total, 1);
+  assert.equal((await post('/api/sync/mode', { mode: 'invalid' })).status, 400);
+  const switched = (await post('/api/sync/mode', { mode: 'canonical_mirror' })).data;
+  assert.equal(switched.syncMode.id, 'canonical_mirror');
+  assert.deepEqual(switched.autoSync.targets, ['qq']);
+  assert.equal((await get('/api/sync/preview', { headers })).status, 409);
+  assert.equal((await post('/api/sync/check', { mode: 'union_convergence' })).data.mode, 'canonical_mirror');
+  const stale = await post('/api/sync/execute-additions', { previewId: before.previewId, dryRun: false });
+  assert.equal(stale.status, 409);
+  assert.match(stale.error, /预览/);
+  // Identity review/apply routes must forward previewId (passing previewId clears preview-mismatch guard)
+  const freshCheck = (await post('/api/sync/check', {})).data;
+  const idReviewStale = await post('/api/ai/identity/review', { previewId: 'stale-id', consent: true });
+  assert.equal(idReviewStale.status, 409);
+  assert.match(idReviewStale.error, /同步预览已更新/);
+  const idReviewFresh = await post('/api/ai/identity/review', { previewId: freshCheck.previewId, consent: true });
+  assert.equal(idReviewFresh.status, 409);
+  assert.doesNotMatch(idReviewFresh.error, /同步预览已更新/);
+  const idApplyStale = await post('/api/ai/identity/apply', { previewId: 'stale-id', confirmText: 'APPLY HIGH CONFIDENCE AI IDENTITY DRAFTS' });
+  assert.equal(idApplyStale.status, 409);
+  assert.match(idApplyStale.error, /同步预览已更新/);
+  const idApplyFresh = await post('/api/ai/identity/apply', { previewId: freshCheck.previewId, confirmText: 'APPLY HIGH CONFIDENCE AI IDENTITY DRAFTS' });
+  assert.equal(idApplyFresh.status, 409);
+  assert.doesNotMatch(idApplyFresh.error, /同步预览已更新/);
+  assert.equal((await post('/api/qq/browser/open', {})).status, 404);
+});
 
 test('HTTP sessions, isolated progress, cached state, secret handling and deletion guard', { timeout: 15000 }, async (t) => {
   const get = await localServer(t);

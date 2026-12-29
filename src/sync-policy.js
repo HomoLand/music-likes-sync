@@ -62,9 +62,10 @@ export function listSyncPolicies() {
 }
 
 export function buildSyncPolicyPlan(input = {}) {
-  const policy = normalizePolicy(input.policy || 'canonical_mirror');
   const snapshots = normalizeSnapshotMap(input.snapshots || {});
   const participants = normalizePlatforms(input.platforms || input.participants || activeSnapshotPlatforms(snapshots));
+  const appleQQPair = participants.length === 2 && participants.includes('apple') && participants.includes('qq');
+  const policy = normalizePolicy(input.policy || (appleQQPair ? 'union_convergence' : 'canonical_mirror'));
   const thresholds = normalizeThresholds(input);
   const generatedAt = input.generatedAt || new Date().toISOString();
   const baseline = input.baseline || null;
@@ -79,6 +80,13 @@ export function buildSyncPolicyPlan(input = {}) {
       thresholds,
       reviewDecisions: input.reviewDecisions,
     });
+  }
+
+  if (policy === 'union_convergence' && appleQQPair && snapshots.apple && snapshots.qq) {
+    const [{ mirror }] = buildCanonicalMirrorPair({ generatedAt, snapshots, thresholds, reviewDecisions: input.reviewDecisions }, 'apple', ['qq']);
+    const operations = mirror.operations.map(unionPairOperation).filter(Boolean);
+    return finishPolicyPlan({ version: SYNC_POLICY_SCHEMA_VERSION, mode: 'policy_sync', policy, generatedAt,
+      participants, thresholds, targets: ['qq', 'apple'], operations });
   }
 
   const unified = buildUnifiedForParticipants(snapshots, participants, thresholds);
@@ -248,9 +256,23 @@ export function upsertTombstoneDecision(state = {}, input = {}) {
   return current;
 }
 
-function buildCanonicalMirrorPlan(input) {
-  const source = normalizePlatform(input.source || 'apple');
-  const targets = normalizePlatforms(input.targets || []);
+function unionPairOperation(op) {
+  const common = { ...op, id: `sync-qq-${op.id}`, policy: 'union_convergence', destructive: false,
+    platforms: ['apple', 'qq'], sourcePlatform: 'apple', targetPlatform: 'qq' };
+  if (op.action !== 'remove') {
+    return policyOperation({ ...common, status: op.action === 'add' ? 'needs_resolution' : op.action === 'review' ? 'needs_review' : op.status });
+  }
+  if (op.reason === 'duplicate_target_extra') {
+    return policyOperation({ ...common, id: `sync-qq-dup-${op.id}`, action: 'keep', status: 'ready',
+      reason: 'duplicate_target_ignored', message: '保留 QQ 音乐中的重复收藏。' });
+  }
+  if (!op.targetTrack?.title && !op.targetTrack?.artist) return null;
+  return policyOperation({ ...common, id: `sync-apple-${op.id}`, action: 'add', status: 'needs_resolution',
+    sourcePlatform: 'qq', targetPlatform: 'apple', sourceTrack: op.targetTrack, targetTrack: null, candidateTrack: null,
+    reason: 'missing_from_apple', message: 'QQ 音乐已收藏，待补齐到 Apple Music 喜爱歌曲。' });
+}
+
+function buildCanonicalMirrorPair(input, source, targets) {
   if (source !== 'apple') {
     throw new Error('canonical_mirror currently supports apple as the source through the existing mirror engine.');
   }
@@ -279,10 +301,13 @@ function buildCanonicalMirrorPlan(input) {
   });
   const initialMirrors = buildMirrors(sourceSnapshot);
   const enrichedSource = enrichCanonicalSourceWithTargetAliases(sourceSnapshot, initialMirrors);
-  const mirrors = enrichedSource.changed
-    ? buildMirrors(enrichedSource.snapshot)
-    : initialMirrors;
+  return enrichedSource.changed ? buildMirrors(enrichedSource.snapshot) : initialMirrors;
+}
 
+function buildCanonicalMirrorPlan(input) {
+  const source = normalizePlatform(input.source || 'apple');
+  const targets = normalizePlatforms(input.targets || []);
+  const mirrors = buildCanonicalMirrorPair(input, source, targets);
   const childPlans = [];
   const operations = [];
   for (const { target, mirror } of mirrors) {

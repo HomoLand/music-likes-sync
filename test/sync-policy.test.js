@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { buildMirrorSyncPlan } from '../src/mirror-sync.js';
+import { executeMirrorSyncPlan } from '../src/mirror-apply.js';
 import { normalizeTrack } from '../src/normalize.js';
 import {
   WRITABLE_SYNC_PLATFORMS,
@@ -58,6 +59,29 @@ describe('policy-driven sync core', () => {
     );
   });
 
+  it('maps the same mirror matches to symmetric additions without degraded QQ ids or deletes', () => {
+    const snapshots = {
+      apple: snapshot('apple', [track('apple', 'a1', 'Shared', 'Alice', 180000), track('apple', 'a2', 'Mango', 'B', 200000)]),
+      qq: snapshot('qq', [track('qq', 'q1', 'Shared', 'Alice', 180000), track('qq', 'q2', 'Moon', 'C', 250000), track('qq', 'q3', '', '', 0)]),
+    };
+    assert.equal(buildSyncPolicyPlan({ snapshots }).policy, 'union_convergence');
+    const mirror = buildSyncPolicyPlan({ snapshots, policy: 'canonical_mirror' });
+    for (const platforms of [['qq', 'apple'], ['apple', 'qq']]) {
+      const plan = buildSyncPolicyPlan({ snapshots, policy: 'union_convergence', platforms });
+      assert.equal(plan.summary.keep, mirror.summary.keep);
+      assert.equal(plan.summary.remove, 0);
+      assert.equal(plan.summary.destructive, 0);
+      assert.deepEqual(plan.operations.filter((op) => op.action === 'add').map((op) => [op.targetPlatform, op.sourceTrack.id]).sort(), [['apple', 'q2'], ['qq', 'a2']]);
+    }
+  });
+
+  it('never permits an Apple deletion even when operation filters would hide it', async () => {
+    const plan = { mode: 'source_of_truth_mirror', target: { platform: 'apple' }, operations: [] };
+    await assert.rejects(executeMirrorSyncPlan(plan, { actions: ['remove'] }), /Apple Music/);
+    plan.operations.push({ action: 'remove', targetPlatform: 'apple', id: 'unsafe' });
+    await assert.rejects(executeMirrorSyncPlan(plan, { actions: ['add'] }), /Apple Music/);
+  });
+
   it('preserves automatic duplicate-target removal context', () => {
     const sourceSnapshot = snapshot('apple', [
       track('apple', 'a-restore', 'Restore', 'Artist', 281887, { album: 'Restore - EP' }),
@@ -79,6 +103,9 @@ describe('policy-driven sync core', () => {
     assert.equal(policyRemove?.reason, 'duplicate_target_extra');
     assert.equal(policyRemove?.decisionKey, mirrorRemove?.decisionKey);
     assert.equal(policyRemove?.status, 'ready');
+    const union = buildSyncPolicyPlan({ policy: 'union_convergence', snapshots: { apple: sourceSnapshot, qq: targetSnapshot } });
+    assert.equal(union.summary.keep, 2);
+    assert.equal(union.operations.find((op) => op.reason === 'duplicate_target_ignored')?.action, 'keep');
   });
 
   it('preserves safe source and target artwork in canonical preview operations', () => {

@@ -13,8 +13,6 @@ import {
 } from './providers/qq.js';
 import {
   addAppleTracksToFavorites,
-  addAppleTracksToPlaylist,
-  createApplePlaylist,
   searchAppleTracks,
 } from './providers/apple.js';
 import { durationLabel, normalizeText } from './normalize.js';
@@ -55,7 +53,7 @@ export async function buildWritePlan(input = {}) {
   const searchCache = new Map();
   const targetLibrary = buildTargetLibrary(input.targetSnapshot, target);
   const reusableItems = buildReusablePlanMap(input.previousPlan, {
-    target,
+    target, storefront: input.storefront,
     minScore,
     reviewScore,
     searchLimit,
@@ -88,6 +86,7 @@ export async function buildWritePlan(input = {}) {
           item,
           target,
           cookie: input.cookie || '',
+          storefront: input.storefront,
           minScore,
           reviewScore,
           searchLimit,
@@ -147,6 +146,7 @@ export async function buildWritePlan(input = {}) {
     target,
     targetLabel: TARGET_LABELS[target],
     generatedAt: new Date().toISOString(),
+    ...(target === 'apple' ? { storefront: input.storefront || '' } : {}),
     resolve,
     minScore,
     reviewScore,
@@ -350,6 +350,7 @@ export async function executeQQWrite(input = {}) {
 }
 
 export async function executeAppleWrite(input = {}) {
+  if (input.playlistId && !isAppleFavoritesTarget(String(input.playlistId).trim())) throw new Error('Apple Music 仅支持写入喜爱歌曲。');
   const dryRun = input.dryRun !== false;
   const plan = reusableResolvedExecutionPlan(input.previousPlan, 'apple', input)
     || await buildWritePlan({
@@ -362,12 +363,9 @@ export async function executeAppleWrite(input = {}) {
   const acceptedItems = plan.items.filter((item) => item.status === 'accepted' && item.match?.track?.id);
   const writableItems = [...readyItems, ...acceptedItems];
   const trackIds = unique(writableItems.map((item) => item.match.track.id));
-  const playlistName = String(input.playlistName || '').trim() || defaultPlaylistName();
-  const playlistId = String(input.playlistId || '').trim();
-  const useFavorites = !playlistId || isAppleFavoritesTarget(playlistId);
   const playlist = {
-    id: useFavorites ? 'favorites' : playlistId,
-    name: useFavorites ? 'Favorite Songs' : playlistName,
+    id: 'favorites',
+    name: 'Favorite Songs',
     created: false,
   };
 
@@ -392,23 +390,9 @@ export async function executeAppleWrite(input = {}) {
     };
   }
 
-  let writePlaylist = playlist;
-  let add;
-  if (useFavorites) {
-    add = await addAppleTracksToFavorites(trackIds, {
-      batchSize: input.batchSize,
-    });
-  } else {
-    if (!writePlaylist.id) {
-      writePlaylist = {
-        ...(await createApplePlaylist({ name: playlistName, isPublic: false })),
-        created: true,
-      };
-    }
-    add = await addAppleTracksToPlaylist(writePlaylist.id, trackIds, {
-      batchSize: input.batchSize,
-    });
-  }
+  const add = await addAppleTracksToFavorites(trackIds, {
+    batchSize: input.batchSize, musicUserToken: input.musicUserToken,
+  });
 
   const itemByTrackId = new Map();
   for (const item of writableItems) {
@@ -420,7 +404,7 @@ export async function executeAppleWrite(input = {}) {
   return {
     target: 'apple',
     dryRun: false,
-    playlist: writePlaylist,
+    playlist,
     add,
     plan,
   };
@@ -686,6 +670,7 @@ async function searchTargetCandidates(options) {
     const results = options.searchCache.has(cacheKey)
       ? options.searchCache.get(cacheKey)
       : await searchTarget(options.target, options.cookie, query, options.searchLimit, {
+        storefront: options.storefront,
         onRetry: (retry) => notifySearchRetry(options, query, retry),
       });
     options.searchCache.set(cacheKey, results);
@@ -986,6 +971,7 @@ function buildReusablePlanMap(previousPlan, options) {
 }
 
 function isReusablePlan(plan, options) {
+  if (options.target === 'apple' && (options.storefront || '') !== (plan?.storefront || '')) return false;
   if (!plan?.resolve || plan.target !== options.target || !Array.isArray(plan.items)) return false;
   if (!sameNumber(plan.minScore, options.minScore) || !sameNumber(plan.reviewScore, options.reviewScore)) return false;
   return plan.searchLimit === undefined || plan.searchLimit === null || sameNumber(plan.searchLimit, options.searchLimit);
@@ -1000,7 +986,7 @@ function reusableResolvedExecutionPlan(plan, target, options = {}) {
   if (plan.hasMore) return null;
   if ((plan.totalQueue || plan.items.length) > plan.items.length) return null;
   if (!isReusablePlan(plan, {
-    target,
+    target, storefront: options.storefront,
     minScore: clampNumber(options.minScore, 0, 1, 0.82),
     reviewScore: clampNumber(options.reviewScore, 0, 1, 0.68),
     searchLimit: clampNumber(options.searchLimit, 1, 30, 12),

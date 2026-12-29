@@ -2,7 +2,7 @@ import { applySyncSuggestionSafety, buildSyncReviewBatch, requestDeepSeekSyncRev
 
 // Deliberately ignore saved suggestions. Only the current request's exact candidate set is eligible.
 export async function autoApplyAiAdditionReviews(plan, provider, options) {
-  const eligible = (plan?.operations || []).filter((operation) => operation.targetPlatform === 'qq'
+  const eligible = (plan?.operations || []).filter((operation) => ['qq', 'apple'].includes(operation.targetPlatform)
     && operation.action === 'add' && operation.status === 'needs_review' && !operation.blockedReason
     && operation.resolution?.reason !== 'target_catalog_search_incomplete'
     && operation.candidateTrack && operation.candidateTrack.audioQuality?.playable !== false
@@ -36,14 +36,18 @@ export async function autoApplyAiAdditionReviews(plan, provider, options) {
 }
 
 export function buildProductAddReviewItems(plan, options = {}) {
-  const targets = new Set(normalizeTargets(options.targets));
-  const requested = new Set(normalizeIds(options.operationIds));
+  const hasTargetsFilter = options.targets !== undefined;
+  const targets = new Set(hasTargetsFilter ? normalizeTargets(options.targets) : []);
+  if (hasTargetsFilter && !targets.size) return [];
+  const hasIdsFilter = options.operationIds !== undefined;
+  const requested = new Set(hasIdsFilter ? normalizeIds(options.operationIds) : []);
+  if (hasIdsFilter && !requested.size) return [];
   const limit = Math.min(50, Math.max(1, Number(options.limit || 12)));
   return (plan?.operations || [])
     .filter((operation) => operation?.action === 'add')
     .filter((operation) => operation.status === 'needs_review' && operation.candidateTrack)
-    .filter((operation) => !targets.size || targets.has(operation.targetPlatform))
-    .filter((operation) => !requested.size || requested.has(operation.id))
+    .filter((operation) => !hasTargetsFilter || targets.has(operation.targetPlatform))
+    .filter((operation) => !hasIdsFilter || requested.has(operation.id))
     .filter((operation) => options.refresh || !operation.aiReview)
     .slice(0, limit)
     .map(productAddOperationToReviewItem);
@@ -168,7 +172,7 @@ function sanitizeUsage(usage) {
 
 function normalizeTargets(value) {
   const list = Array.isArray(value) ? value : String(value || '').split(',');
-  return [...new Set(list.map((item) => String(item || '').trim().toLowerCase()).filter((item) => item === 'qq' || item === 'netease'))];
+  return [...new Set(list.map((item) => String(item || '').trim().toLowerCase()).filter((item) => item === 'qq' || item === 'apple' || item === 'netease'))];
 }
 
 function normalizeIds(value) {
