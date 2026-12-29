@@ -452,6 +452,34 @@ test('real deletion requires confirmationId and manual decisions reject stale pr
   );
 });
 
+test('Apple HTTP pagination preserves include=catalog and zh-Hans-CN across next pages', async () => {
+  await fs.rm(FILES.appleJson, { force: true });
+  const requestedUrls = [];
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    requestedUrls.push(href);
+    if (href.includes('/playlists?limit=')) {
+      return json({ data: [{ id: 'p.page', attributes: { name: 'Favorite Songs' }, relationships: { catalog: { data: [{ id: 'pl.u-page' }] } } }] });
+    }
+    if (!href.includes('offset=1')) {
+      return json({
+        data: [{ id: 'a1', attributes: { name: '春风吹', artistName: '方大同', durationInMillis: 200000 }, relationships: { catalog: { data: [{ id: 'c1', attributes: { isrc: 'HKI490567103' } }] } } }],
+        next: '/v1/me/library/playlists/p.page/tracks?offset=1',
+        meta: { total: 2 },
+      });
+    }
+    return json({
+      data: [{ id: 'a2', attributes: { name: '肌', artistName: '星野源', durationInMillis: 239000 }, relationships: { catalog: { data: [{ id: 'c2', attributes: { isrc: 'JPVI01820221' } }] } } }],
+      meta: { total: 2 },
+    });
+  };
+  await workflow.updateAppleToken('mock-mut-pages');
+  const refreshed = await workflow.refreshAppleSnapshotForAutoSync();
+  assert.equal(refreshed.tracks.length, 2);
+  const page2Url = requestedUrls.find((u) => u.includes('offset=1'));
+  assert.ok(page2Url && page2Url.includes('include=catalog') && page2Url.includes('l=zh-Hans-CN'), `expected page 2 to preserve include=catalog and l=zh-Hans-CN, got ${page2Url}`);
+});
+
 test('Apple HTTP partial invalid rows reject snapshot overwrite', async () => {
   const prev = snapshot('apple', [song]);
   await writeJson(FILES.appleJson, prev);

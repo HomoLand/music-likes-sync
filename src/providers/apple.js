@@ -390,13 +390,20 @@ async function appleLibraryPages(musicUserToken, endpoint, options) {
   const rows = [];
   let expectedTotal = 0;
   let next = new URL(endpoint, AMP_ORIGIN);
+  const carryParams = [...next.searchParams.entries()].filter(([key]) => key !== 'offset');
   const pathname = next.pathname;
   while (next) {
     if (next.origin !== AMP_ORIGIN || next.pathname !== pathname || seen.has(next.href)) throw new Error('Apple 分页地址异常。');
     seen.add(next.href);
     const response = await (options.fetchImpl || fetch)(next.href, {
       method: 'GET',
-      headers: { authorization: `Bearer ${token}`, 'music-user-token': musicUserToken, origin: 'https://music.apple.com', referer: 'https://music.apple.com/' },
+      headers: {
+        authorization: `Bearer ${token}`,
+        'music-user-token': musicUserToken,
+        origin: 'https://music.apple.com',
+        referer: 'https://music.apple.com/',
+        'accept-language': 'zh-CN,zh;q=0.9',
+      },
       signal: AbortSignal.timeout(20000), redirect: 'error',
     });
     if (!response.ok) {
@@ -410,18 +417,23 @@ async function appleLibraryPages(musicUserToken, endpoint, options) {
     if (options.verifyOnly) break;
     expectedTotal = Math.max(expectedTotal, Number(page.meta?.total) || 0);
     next = page.next ? new URL(page.next, next) : null;
+    if (next) {
+      for (const [key, value] of carryParams) {
+        if (!next.searchParams.has(key)) next.searchParams.set(key, value);
+      }
+    }
     if ((next && !page.data.length) || (!next && expectedTotal > rows.length)) throw new Error('Apple Music 分页缺失。');
   }
   return rows;
 }
 
 export async function verifyAppleUserToken(musicUserToken, options = {}) {
-  await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=1`, { ...options, verifyOnly: true });
+  await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=1&l=zh-Hans-CN&platform=web`, { ...options, verifyOnly: true });
   return true;
 }
 
 export async function fetchAppleLikedViaHttp(musicUserToken, options = {}) {
-  const playlists = await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=100`, options);
+  const playlists = await appleLibraryPages(musicUserToken, `${LIBRARY}?limit=100&l=zh-Hans-CN&platform=web`, options);
   const selected = selectAppleFavoritePlaylist(playlists);
   if (!selected) throw new Error('未找到 Apple Music 喜爱歌曲歌单。');
   const { playlistId, catalogId } = selected;
@@ -431,7 +443,11 @@ export async function fetchAppleLikedViaHttp(musicUserToken, options = {}) {
   const same = [catalogUrl, libraryUrl].some((url) => url && appleSourceIdentity(url) === appleSourceIdentity(previous))
     || (!catalogId && options.current?.method === 'musickit-api' && options.current?.playlistId === playlistId);
   const source = same && /^https:\/\/music\.apple\.com\//i.test(previous) ? previous : catalogUrl || libraryUrl;
-  const items = await appleLibraryPages(musicUserToken, `${LIBRARY}/${encodeURIComponent(playlistId)}/tracks?limit=100&include=catalog`, options);
+  const items = await appleLibraryPages(
+    musicUserToken,
+    `${LIBRARY}/${encodeURIComponent(playlistId)}/tracks?limit=100&include=catalog&l=zh-Hans-CN&platform=web`,
+    options,
+  );
   const rows = items.map((item) => {
     const catalog = item.relationships?.catalog?.data?.[0];
     const attrs = { ...catalog?.attributes, ...item.attributes };
