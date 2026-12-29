@@ -130,6 +130,9 @@ async function ensureQQMusicBrowser(url, options = {}) {
   if (!(await isDebuggerReady())) {
     const edgePath = await findEdgePath();
     await fs.mkdir(EDGE_PROFILE_DIR, { recursive: true });
+    for (const lock of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+      await fs.rm(path.join(EDGE_PROFILE_DIR, lock), { force: true }).catch(() => {});
+    }
     const args = [
       ...chromiumFlags,
       `--remote-debugging-port=${DEBUG_PORT}`,
@@ -296,10 +299,15 @@ async function openQQLoginPanel(page) {
 
 async function waitForQQQrImages(page, timeout) {
   const startedAt = Date.now();
+  let firstPartialAt = 0;
   let last = null;
   while (Date.now() - startedAt < timeout) {
     last = await captureQQQrImages(page.webSocketDebuggerUrl).catch(() => null);
-    if (last?.qq || last?.wechat) return last;
+    if (last?.qq && last?.wechat) return last;
+    if (last?.qq || last?.wechat) {
+      if (!firstPartialAt) firstPartialAt = Date.now();
+      else if (Date.now() - firstPartialAt >= 3500) return last;
+    }
     await new Promise((resolve) => setTimeout(resolve, 450));
   }
   return last;
@@ -318,7 +326,8 @@ async function captureQQQrImages(webSocketDebuggerUrl) {
       .filter((event) => event.method === 'Runtime.executionContextCreated')
       .map((event) => event.params?.context)
       .filter(Boolean);
-    const qq = await captureFrameQr(session, frames, contexts, 'xui.ptlogin2.qq.com', 'img.qrImg');
+    const qq = await captureFrameQr(session, frames, contexts, 'graph.qq.com', '.plain-qrcode, [role="img"][aria-label*="二维码"], img.qrImg, canvas')
+      || await captureFrameQr(session, frames, contexts, 'xui.ptlogin2.qq.com', 'img.qrImg');
     const wechat = await captureFrameQr(session, frames, contexts, 'open.weixin.qq.com', 'img.js_qrcode_img');
     return { ...(qq ? { qq } : {}), ...(wechat ? { wechat } : {}) };
   } finally {
@@ -340,13 +349,23 @@ async function captureFrameQr(session, frames, contexts, hostname, selector) {
   if (!context) return '';
 
   const expression = `(() => {
-    const image = document.querySelector(${JSON.stringify(selector)});
-    if (!image?.complete || !image.naturalWidth || !image.naturalHeight) return '';
-    const canvas = document.createElement('canvas');
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
-    canvas.getContext('2d').drawImage(image, 0, 0);
-    return canvas.toDataURL('image/png');
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return '';
+    if (node.tagName === 'IMG') {
+      if (!node.complete || !node.naturalWidth || !node.naturalHeight) return '';
+      const canvas = document.createElement('canvas');
+      canvas.width = node.naturalWidth;
+      canvas.height = node.naturalHeight;
+      canvas.getContext('2d').drawImage(node, 0, 0);
+      return canvas.toDataURL('image/png');
+    }
+    if (node.tagName === 'CANVAS') {
+      if (!node.width || !node.height) return '';
+      return node.toDataURL('image/png');
+    }
+    const bg = node.style?.backgroundImage || getComputedStyle(node).backgroundImage || '';
+    const m = bg.match(/url\\(["']?(data:image\\/(?:png|jpeg|webp);base64,[^"')]+)["']?\\)/i);
+    return m ? m[1] : '';
   })()`;
   const result = await session.call('Runtime.evaluate', {
     expression,
@@ -354,7 +373,7 @@ async function captureFrameQr(session, frames, contexts, hostname, selector) {
     returnByValue: true,
   });
   const image = String(result?.result?.value || '');
-  return image.startsWith('data:image/png;base64,') && image.length > 500 ? image : '';
+  return /^data:image\/(?:png|jpeg|webp);base64,/i.test(image) && image.length > 500 ? image : '';
 }
 
 function flattenFrameTree(frameTree, result = []) {

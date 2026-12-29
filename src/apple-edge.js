@@ -49,6 +49,9 @@ export async function openAppleMusicBrowser(url = DEFAULT_APPLE_URL, options = {
   if (!(await isDebuggerReady())) {
     const edgePath = await findEdgePath();
     await fs.mkdir(EDGE_PROFILE_DIR, { recursive: true });
+    for (const lock of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+      await fs.rm(path.join(EDGE_PROFILE_DIR, lock), { force: true }).catch(() => {});
+    }
     const args = [
       ...chromiumFlags,
       `--remote-debugging-port=${DEBUG_PORT}`,
