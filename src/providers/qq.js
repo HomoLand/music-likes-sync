@@ -849,6 +849,9 @@ async function directSearchQQ(cookie, keywords, limit) {
     }
     const result = decodeQQJson(text);
     const code = Number(result?.req?.code ?? result?.code ?? 0);
+    if (code === 2001) {
+      return [];
+    }
     if (code !== 0) {
       throw new Error(`QQ 音乐搜索失败：code ${code}`);
     }

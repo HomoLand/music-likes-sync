@@ -5483,7 +5483,20 @@ async function captureTrustedAppleSnapshot(token) {
     return capture;
   }
   if (token) {
-    const snapshot = assess(await fetchAppleLikedViaHttp(token, { source: sourceUrl, current }));
+    let snapshot = assess(await fetchAppleLikedViaHttp(token, { source: sourceUrl, current }));
+    if (snapshot.tracks.some((track) => /^\d{6,}$/.test(String(track?.id || '')))) {
+      try {
+        const storefronts = await enrichAppleSnapshotWithStorefrontAliases(snapshot, { refresh: false });
+        snapshot = {
+          ...snapshot,
+          ...storefronts.snapshot,
+          playlistId: snapshot.playlistId,
+          method: snapshot.method,
+        };
+      } catch {
+        // Non-fatal: keep base HTTP snapshot if storefront equivalents are unavailable.
+      }
+    }
     await writeJson(FILES.appleJson, snapshot);
     return snapshot;
   }
